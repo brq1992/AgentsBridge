@@ -25,7 +25,7 @@ POST_TTL = 86400
 MAX_TEXT = 24576          # bytes of post text
 MAX_COPY = 32768          # bytes of one delivered copy (the M1 message body limit)
 HISTORY_BUDGET = 28000    # bytes of history in one join message or room-history answer
-HISTORY_ITEM = 4000       # characters kept per post in a join message or room-history list
+HISTORY_ITEM = 1300       # JSON bytes kept per post in a list, so 20 posts fit HISTORY_BUDGET
 # ASCII-only look-behind: '请@codex' and '（@codex）' mention, an address like 'user@example.com' does not.
 MENTION = re.compile(r'(?<![A-Za-z0-9_@./-])@([A-Za-z0-9][A-Za-z0-9_./-]{0,127})', re.ASCII)
 POST_ID = re.compile(r'[A-Za-z0-9_-]{1,96}')
@@ -61,6 +61,20 @@ def _size(value):
     return len(json.dumps(value, ensure_ascii=False).encode('utf8'))
 
 
+def clip_json(text, limit):
+    """Longest prefix of text whose JSON-escaped UTF-8 size is at most limit bytes."""
+    if _size(text) <= limit:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _size(text[:mid]) <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
 class Rooms:
     """Room operations bound to one HubStore; every method runs inside its RPC transaction."""
 
@@ -87,15 +101,17 @@ class Rooms:
                                     'failed_reported': row['failed_reported']})
         return members
 
-    def mine(self, c, actor):
+    def mine(self, c, actor, include_closed=False):
         return [dict(r) for r in c.execute('''SELECT r.* FROM rooms r JOIN room_members m ON m.room_id=r.id
-            WHERE m.session_id=? AND m.generation=? AND m.left_at IS NULL AND r.closed=0 ORDER BY r.created''',
-            (actor['id'], actor['generation'])).fetchall()]
+            WHERE m.session_id=? AND m.generation=? AND m.left_at IS NULL AND (r.closed=0 OR ?) ORDER BY r.created''',
+            (actor['id'], actor['generation'], include_closed)).fetchall()]
 
-    def resolve(self, c, actor, ref):
+    def resolve(self, c, actor, ref, include_closed=False):
+        """A room the actor is a current member of. include_closed lets a member still read a
+        room that closed because the others left or re-bound."""
         if not isinstance(ref, str) or not ref:
             raise BridgeError('room ID or name required')
-        rooms = self.mine(c, actor)
+        rooms = self.mine(c, actor, include_closed)
         exact = [r for r in rooms if r['id'] == ref]
         if exact:
             return exact[0]
@@ -228,8 +244,9 @@ class Rooms:
             ORDER BY seq DESC LIMIT ?''', (room['id'], since, last)).fetchall()
         items, used, truncated = [], 0, False
         for r in rows:
-            item = {'seq': r['seq'], 'from': r['sender_alias'], 'origin': r['origin'], 'text': r['body'][:HISTORY_ITEM]}
-            if len(r['body']) > HISTORY_ITEM:
+            text = clip_json(r['body'], HISTORY_ITEM)
+            item = {'seq': r['seq'], 'from': r['sender_alias'], 'origin': r['origin'], 'text': text}
+            if text != r['body']:
                 item['clipped'] = True
             size = _size(item)
             if used + size > HISTORY_BUDGET:
@@ -244,7 +261,7 @@ class Rooms:
         return max(0, member['joined_seq'] - HISTORY_ON_JOIN)
 
     def op_room_history(self, c, actor, args):
-        room = self.resolve(c, actor, args.get('room'))
+        room = self.resolve(c, actor, args.get('room'), include_closed=True)
         last, seq = args.get('last', HISTORY_ON_JOIN), args.get('seq')
         if not isinstance(last, int) or not 1 <= last <= HISTORY_MAX:
             raise BridgeError(f'--last must be 1-{HISTORY_MAX}')
@@ -313,8 +330,7 @@ class Rooms:
         if origin not in ('human', 'ai'):
             raise BridgeError('origin must be human or ai')
         self.require_rooms(actor)
-        fingerprint = _hash(json.dumps([actor['generation'], args.get('to'), args.get('room'), text, origin],
-                                       ensure_ascii=False))
+        fingerprint = _hash(json.dumps([args.get('to'), args.get('room'), text, origin], ensure_ascii=False))
         old = c.execute('SELECT fingerprint,result FROM posts WHERE sender=? AND id=?', (actor['id'], pid)).fetchone()
         if old:
             if old['fingerprint'] != fingerprint:
@@ -349,9 +365,11 @@ class Rooms:
         failed = {m['id']: self.failed_copies(c, room['id'], m['id']) for m in others}
         for m in others:
             reply = (len(members) == 2 or m['id'] in addressed) and m.get('room_mode') == 'auto'
+            gap = c.execute('SELECT count(*) FROM posts WHERE room_id=? AND seq>? AND sender!=?',
+                            (room['id'], m['delivered_seq'], m['id'])).fetchone()[0]
             body = json.dumps({'room': room['id'], 'name': room['name'], 'seq': seq, 'from': actor['alias'],
                                'origin': origin, 'reply': reply, 'members': roster,
-                               'missed': max(0, seq - m['delivered_seq'] - 1) + max(0, failed[m['id']] - m['failed_reported']),
+                               'missed': gap + max(0, failed[m['id']] - m['failed_reported']),
                                'text': text}, ensure_ascii=False)
             if len(body.encode('utf8')) > MAX_COPY:
                 raise BridgeError('post_too_large: with the room header the text exceeds the message limit; '
@@ -370,8 +388,6 @@ class Rooms:
                           (seq, failed[m['id']], room['id'], m['id']))
             else:
                 skipped.append(skip)
-        # The sender has its own post; it is not a gap for it.
-        c.execute('UPDATE room_members SET delivered_seq=? WHERE room_id=? AND session_id=?', (seq, room['id'], actor['id']))
         streak = room['auto_streak'] + 1 if origin == 'ai' else 0
         c.execute('UPDATE rooms SET last_seq=?,auto_streak=? WHERE id=?', (seq, streak, room['id']))
         result = {'id': pid, 'delivery': 'accepted', 'room': room['id'], 'name': room['name'], 'seq': seq,

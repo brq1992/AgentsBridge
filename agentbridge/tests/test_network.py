@@ -175,12 +175,34 @@ class NetworkTests(unittest.TestCase):
         sent=b.forward('/send',{'actor':sb['id'],'to':'win-a/echo','body':'still connected','message_id':uid()})
         self.assertEqual(sent['delivery'],'accepted')
 
-    def test_snapshot_carries_only_enabled_bindings(self):
+    def test_snapshot_stays_within_the_hub_limit_disabled_first(self):
         a,sa=self.agent('win-a',start=False)
         for i in range(140):
             other=a.store.bind('codex',str(uuid.uuid4()),f'old{i}','echo',{})
             a.store.unbind(other['id'])
-        self.assertEqual([s['alias'] for s in a._snapshot()],['echo'])
+        moved=a.store.bind('codex',str(uuid.uuid4()),'old5','echo',{})       # reuses a retired name
+        snapshot=a._snapshot()
+        self.assertEqual(len(snapshot),128)
+        enabled=[s['alias'] for s in snapshot if s['enabled']]
+        self.assertEqual(sorted(enabled),['echo','old5'])
+        self.assertTrue(all(not s['enabled'] for s in snapshot[:126]))          # disabled entries come first
+        self.assertIn('old5.old.',' '.join(s['alias'] for s in snapshot[:126]))   # the retired holder is kept
+        self.assertEqual(moved['alias'],'old5')
+
+    def test_reused_name_registers_on_a_hub_that_writes_entries_in_order(self):
+        a,sa=self.agent('win-a',start=False)
+        x=a.store.bind('codex',str(uuid.uuid4()),'claude','echo',{})
+        hub={}                                       # alias -> session, as a 318ac79 Hub keeps it (UNIQUE alias)
+        def register(snapshot):
+            for e in snapshot:
+                key=e['tool']+':'+e['native_id']
+                owner=next((k for k,v in hub.items() if v==e['alias'] and k!=key),None)
+                if owner:
+                    raise AssertionError('UNIQUE constraint failed: sessions.alias')
+                hub[key]=e['alias']
+        register(a._snapshot())
+        a.store.bind('codex',str(uuid.uuid4()),'claude','echo',{},release=(x['id'],x['generation']))
+        register(a._snapshot())
 
     def test_post_blocked_by_rooms_off_is_never_retried(self):
         a,sa=self.agent('win-a',start=False)
@@ -192,6 +214,17 @@ class NetworkTests(unittest.TestCase):
                 c.execute("INSERT INTO net_jobs(id,envelope,state,sequence) VALUES(?,?,'blocked',1)",(mid,json.dumps(envelope)))
                 a._enqueue(c,'report',{'message_id':mid,'sequence':1,'phase':'blocked','error':None,'detail':None})
         self.assertEqual(a.retry_preflight(sa['id']),['m_request'])
+
+    def test_rooms_off_block_stays_final_after_switching_back(self):
+        a,sa=self.agent('win-a',start=False)
+        a.store.bind('codex',sa['native_id'],'echo','echo',{},room_mode='auto')
+        with a.store.connect() as c:
+            envelope={'id':'m_post','kind':'post','receiver':a.node_id+':'+sa['id'],'receiver_gen':sa['generation'],
+                      'project':'echo','expires':time.time()+3600,'body':'x'}
+            c.execute("INSERT INTO net_jobs(id,envelope,state,sequence,error) VALUES(?,?,'blocked',1,?)",
+                      ('m_post',json.dumps(envelope),json.dumps({'reason':'rooms_off'})))
+            a._enqueue(c,'report',{'message_id':'m_post','sequence':1,'phase':'blocked','error':None,'detail':None})
+        self.assertEqual(a.retry_preflight(sa['id']),[])
 
     def test_renotify_skips_only_room_posts(self):
         a,sa=self.agent('win-a',start=False)

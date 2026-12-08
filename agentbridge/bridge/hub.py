@@ -257,10 +257,16 @@ class HubStore(Store):
                 node=self._node(c,node_id)
                 c.execute('UPDATE nodes SET last_seen=? WHERE id=?',(time.time(),node_id))
                 actor=None
-                if op in ('send','ack','reply','status')+rooms.ROOM_OPS:
-                    actor=self._owned(c,node,args['actor'])
                 cached=c.execute('SELECT * FROM rpc_results WHERE node_id=? AND request_id=?',(node_id,request_id)).fetchone()
-                if actor and not cached and args.get('generation')!=actor['generation']:
+                if op in ('send','ack','reply','status')+rooms.ROOM_OPS:
+                    if cached:
+                        # A replay of a committed request answers with its result even if the
+                        # binding was re-bound or disabled since; it must still be this node's.
+                        if not str(args.get('actor','')).startswith(node_id+':'):
+                            raise BridgeError('node cannot act as another node/session')
+                    else:
+                        actor=self._owned(c,node,args['actor'])
+                if actor and args.get('generation')!=actor['generation']:
                     if op=='ack':
                         # A room copy for a binding that has since been rebound can never be
                         # received; free its slot now (the generation is not checked for this).

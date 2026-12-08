@@ -13,6 +13,8 @@ import uuid
 
 from . import adapters
 from .rooms import CAPABILITY, ROOM_OPS
+
+ROOMS_OFF='rooms_off'
 from .store import SESSION_SELECT, BridgeError, uid
 
 
@@ -314,8 +316,8 @@ class RemoteAgent:
             for row in c.execute("SELECT * FROM net_jobs WHERE state='blocked'").fetchall():
                 m=json.loads(row['envelope'])
                 reports=history.get(m['id'],[])
-                if m.get('kind')=='post' and session['room_mode']=='off':
-                    continue                     # opted out of rooms: a post block is final, never retried
+                if m.get('kind')=='post' and (session['room_mode']=='off' or ROOMS_OFF in (row['error'] or '')):
+                    continue                     # blocked because rooms were off: final, even after switching back
                 if (m['receiver']!=self.node_id+':'+local_id or m['receiver_gen']!=session['generation']
                     or m['project']!=session['project'] or m['expires']<=time.time()
                     or sorted(r['sequence'] for r in reports)!=list(range(1,row['sequence']+1))
@@ -352,9 +354,10 @@ class RemoteAgent:
             args['actor']=self.node_id+':'+actor['id']
             args['generation']=actor['generation']
             if op=='status' and args.get('message_id'):
+                # A committed attempt wins over a later refused resend of the same ID.
                 local_post=c.execute("""SELECT state,result,error FROM net_ops WHERE op='post'
                     AND json_extract(args,'$.message_id')=? AND json_extract(args,'$.actor')=?
-                    ORDER BY seq DESC LIMIT 1""",(args['message_id'],args['actor'])).fetchone()
+                    ORDER BY state='done' DESC,seq DESC LIMIT 1""",(args['message_id'],args['actor'])).fetchone()
                 if local_post:
                     # Posts are kept by the Hub per room, not as messages: report the outbox result.
                     return {'id':args['message_id'],'kind':'post',
@@ -457,11 +460,17 @@ class RemoteAgent:
     def _snapshot(self):
         aliases=self.config.get('local_aliases')
         projects=set(self.config['projects'])
-        # Enabled bindings only: the Hub disables whatever is missing, and the snapshot stays
-        # under its 128-entry limit however many old conversations a node has had.
-        return [{k:s[k] for k in ('tool','native_id','alias','project','generation','enabled','room_mode')}
-                for s in self.store.sessions() if s['enabled'] and s['project'] in projects
-                and (not aliases or s['alias'] in aliases)]
+        rows=[{k:s[k] for k in ('tool','native_id','alias','project','generation','enabled','room_mode')}
+              for s in self.store.sessions() if s['project'] in projects and (not aliases or s['alias'] in aliases)]
+        enabled=[r for r in rows if r['enabled']]
+        # Disabled bindings go first so a Hub that writes entries in order (318ac79) moves a
+        # reused name off its old holder before the new holder claims it. Within the Hub's
+        # 128-entry limit, retired names (moved to another conversation) are kept first;
+        # whatever is left out the Hub simply marks disabled.
+        disabled=sorted((r for r in rows if not r['enabled']),key=lambda r:'.old.' not in r['alias'])
+        return disabled[:max(0,self.SNAPSHOT_LIMIT-len(enabled))]+enabled[:self.SNAPSHOT_LIMIT]
+
+    SNAPSHOT_LIMIT=128
 
     def _exchange(self,ws,op,args,rid=None):
         rid=rid or uid('rpc')
@@ -653,9 +662,12 @@ class RemoteAgent:
                 if current!='accepted':
                     continue
                 current_session=c.execute(SESSION_SELECT+' WHERE s.id=?',(local_id,)).fetchone()
+                if current_session and m.get('kind')=='post' and current_session['room_mode']=='off':
+                    self._phase(c,m['id'],'blocked',{'reason':ROOMS_OFF})
+                    self.wake.set()
+                    continue
                 if (not current_session or not current_session['enabled'] or
                     current_session['generation']!=m['receiver_gen'] or current_session['project']!=m['project']
-                    or (m.get('kind')=='post' and current_session['room_mode']=='off')
                     or m['expires']<=time.time()):
                     self._phase(c,m['id'],'blocked',{'reason':'binding changed or expired before submission'})
                     self.wake.set()

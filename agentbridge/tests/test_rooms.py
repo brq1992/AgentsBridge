@@ -109,12 +109,40 @@ class RoomTests(unittest.TestCase):
         room = self.post('na', 'go', to='nb/codex', origin='human')['room']
         big = 'x' * (rooms.MAX_TEXT - 100)
         with patch.object(rooms, 'RATE_PER_MINUTE', 1000):
-            for i in range(10):
+            for i in range(30):
                 self.post('na', big, room=room, origin='human')
         answer = self.rpc('nb', 'room_history', room=room, last=50)
         self.assertTrue(answer['truncated'])
         self.assertLessEqual(len(json.dumps(answer, ensure_ascii=False).encode()), rooms.HISTORY_BUDGET + 2000)
-        self.assertEqual(answer['posts'][-1]['seq'], 11)              # the newest posts are kept
+        self.assertEqual(answer['posts'][-1]['seq'], 31)              # the newest posts are kept
+        self.assertTrue(all(p['clipped'] for p in answer['posts']))
+
+    def test_lists_clip_by_bytes_so_long_chinese_posts_do_not_crowd_out_others(self):
+        room = self.post('na', 'go', to='nb/codex', origin='human')['room']
+        with patch.object(rooms, 'RATE_PER_MINUTE', 1000):
+            for i in range(25):
+                self.post('na', '长' * 5000, room=room, origin='human')
+        answer = self.rpc('nb', 'room_history', room=room, last=20)
+        self.assertEqual(len(answer['posts']), 20)
+        self.assertEqual(len(self.rpc('nb', 'room_history', room=room, seq=26)['posts'][0]['text']), 5000)
+
+    def test_closed_room_history_stays_readable(self):
+        room = self.post('na', 'hello', to='nb/codex', origin='human')['room']
+        self.rpc('nb', 'room_leave', room=room)                      # the room closes
+        self.assertEqual([p['text'] for p in self.rpc('na', 'room_history', room=room)['posts']], ['hello'])
+        with self.assertRaises(BridgeError):
+            self.post('na', 'anyone?', room=room)
+
+    def test_missed_ignores_own_posts_but_counts_skipped_ones(self):
+        from bridge import store as store_module
+        room = self.post('na', 'one', to='nb/codex', origin='human')
+        with patch.object(store_module, 'POST_PENDING_LIMIT', 1):
+            second = self.post('na', 'two', room=room['room'], origin='human')         # skipped: nb is full
+        self.assertEqual(second['skipped'][0]['to'], 'nb/codex')
+        self.rpc('nb', 'ack', message_id=room['delivered_to'][0]['message_id'])
+        self.post('nb', 'three', room=room['room'], origin='human')
+        self.post('na', 'four', room=room['room'], origin='human')
+        self.assertEqual(self.copies('nb')[-1]['missed'], 1)                          # only #2
 
     # ---- limits -----------------------------------------------------------------------
     def test_automatic_run_is_limited_and_a_person_resets_it(self):
@@ -221,6 +249,14 @@ class RoomTests(unittest.TestCase):
         first = self.hub.rpc(self.nodes['na']['node_id'], rid, 'post', args)
         self.register('na', 'claude')                                    # rebound before the resend
         self.assertEqual(self.hub.rpc(self.nodes['na']['node_id'], rid, 'post', args), first)
+        again = self.post('na', 'committed once', to='nb/codex', message_id='p_once', origin='human')
+        self.assertEqual(again, first)                                   # same ID, new RPC: same post
+        disabled = dict(self.s['na']) | {'enabled': False}
+        disabled.pop('id')
+        self.hub.rpc(self.nodes['na']['node_id'], uid('rpc'), 'register', {'sessions': [disabled]})
+        self.assertEqual(self.hub.rpc(self.nodes['na']['node_id'], rid, 'post', args), first)
+        with self.assertRaises(BridgeError):                             # another node cannot replay it
+            self.hub.rpc(self.nodes['nb']['node_id'], rid, 'post', args)
 
     def test_missed_counts_copies_that_expired(self):
         room = self.post('na', 'go', to='nb/codex', origin='human')['room']
@@ -337,6 +373,19 @@ class RoomTests(unittest.TestCase):
         # Rolling back to a release that inserts sessions positionally must keep working.
         with contextlib.closing(sqlite3.connect(path)) as c, c:
             c.execute("INSERT INTO sessions VALUES('n1:codex:y','old/codex2','codex','y','p','g',1,'{}')")
+
+    def test_database_from_a_prerelease_build_reads_the_new_mode(self):
+        path = Path(self.temp.name) / 'pre.sqlite'
+        with contextlib.closing(sqlite3.connect(path)) as c, c:
+            c.execute('''CREATE TABLE sessions (id TEXT PRIMARY KEY, alias TEXT UNIQUE NOT NULL, tool TEXT NOT NULL,
+                native_id TEXT NOT NULL, project TEXT NOT NULL, generation TEXT NOT NULL,
+                enabled INTEGER NOT NULL, metadata TEXT NOT NULL, room_mode TEXT NOT NULL DEFAULT 'off')''')
+        hub = HubStore(path)
+        node = hub.add_node('np', ['p'])
+        hub.rpc(node['node_id'], uid('rpc'), 'register', {'sessions': [
+            {'tool': 'codex', 'native_id': str(uuid.uuid4()), 'alias': 'codex', 'project': 'p',
+             'generation': uid('g'), 'enabled': True, 'room_mode': 'auto'}]})
+        self.assertEqual(hub.sessions()[0]['room_mode'], 'auto')
 
     def test_agent_ledger_stays_compatible_with_older_releases(self):
         from bridge.store import Store

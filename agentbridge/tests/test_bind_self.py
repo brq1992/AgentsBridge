@@ -100,10 +100,12 @@ class BindHere(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    metadata_pid = 1
+
     def metadata(self, native):
         if native not in self.live:
             raise BridgeError('bound Claude conversation is not running')
-        return {'pid': 1, 'native': native}
+        return {'pid': self.metadata_pid, 'native': native}
 
     def bind(self, native=CLAUDE, **extra):
         body = {'tool': 'claude', 'native_id': native, 'directory': str(self.tmp / native[:4] / 'agentbridge-client')} | extra
@@ -181,6 +183,29 @@ class BindHere(unittest.TestCase):
         self.assertEqual(self.bind()['room_mode'], 'off')         # re-running to recover the prefix keeps 'off'
         self.assertEqual(self.bind(room_mode='auto')['room_mode'], 'auto')
 
+    def test_off_survives_unbind_and_takeover(self):
+        self.bind(room_mode='off')
+        self.store.unbind('claude')
+        self.assertEqual(self.bind()['room_mode'], 'off')
+        self.bind(OTHER, alias='claude', takeover=True)                 # another conversation takes the name
+        again = self.bind()
+        self.assertEqual((again['alias'], again['room_mode']), ('claude-2', 'off'))
+
+    def test_restarted_claude_keeps_its_generation(self):
+        first = self.bind()
+        self.metadata_pid = 99
+        again = self.bind()
+        self.assertEqual(again['generation'], first['generation'])
+        stored = next(s for s in self.store.sessions() if s['native_id'] == CLAUDE)
+        self.assertEqual(json.loads(stored['metadata'])['pid'], 99)
+
+    def test_codex_wrapper_script_is_refused(self):
+        wrapper = self.tmp / 'codex.cmd'
+        wrapper.write_text('')
+        with self.assertRaises(BridgeError):
+            selfbind.bind_here(self.store, {'tool': 'codex', 'native_id': CODEX, 'cli': str(wrapper), 'codex_home': 'H',
+                                            'directory': str(self.tmp / 'w' / 'agentbridge-client')}, self.grants.append)
+
     def test_never_chosen_mode_becomes_auto(self):
         self.store.bind('claude', CLAUDE, 'legacy', 'proj-x', {'pid': 1, 'native': CLAUDE})
         r = self.bind()
@@ -221,7 +246,9 @@ class BindHere(unittest.TestCase):
         updated.parent.mkdir()
         updated.write_text('')
         cli.unlink()
-        moved = selfbind.bind_here(self.store, body | {'native_id': CODEX, 'cli': str(updated)}, self.grants.append)
+        with patch.object(selfbind.adapters, 'verify_codex_cli', return_value='codex 9.9') as verify:
+            moved = selfbind.bind_here(self.store, body | {'native_id': CODEX, 'cli': str(updated)}, self.grants.append)
+        verify.assert_called_once()
         self.assertEqual(moved['generation'], first['generation'])
 
     def test_stale_bindings(self):

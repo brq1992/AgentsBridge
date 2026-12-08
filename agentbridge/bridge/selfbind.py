@@ -185,14 +185,16 @@ def bind_here(store, b, grant):
         if decision[0] == 'ask':
             return {'needs_choice': True} | decision[1]
         _, chosen, release = decision
-        mine = next((s for s in sessions if s['enabled'] and s['tool'] == tool and s['native_id'] == native), None)
+        own = next((s for s in sessions if s['tool'] == tool and s['native_id'] == native), None)
+        mine = own if own and own['enabled'] else None
         metadata = _metadata(store, tool, native, mine, b)
         if mode is None:
             # Running /agentbridge is this conversation's opt-in; a mode it chose earlier
-            # (including 'off') is kept, only "never chosen" becomes 'auto'.
-            mode = mine['room_mode'] if mine and mine['room_mode_chosen'] else 'auto'
-        # An existing binding keeps its project unless one is asked for explicitly.
-        project = b.get('project') or (mine['project'] if mine else default_project())
+            # (including 'off', and also before an unbind or takeover) is kept; only
+            # "never chosen" becomes 'auto'.
+            mode = own['room_mode'] if own and own['room_mode_chosen'] else 'auto'
+        # A binding this conversation had keeps its project unless one is asked for explicitly.
+        project = b.get('project') or (own['project'] if own else default_project())
         try:
             session = store.bind(tool, native, chosen, project, metadata, room_mode=mode,
                                  release=(release['id'], release['generation']) if release else None)
@@ -210,11 +212,20 @@ def bind_here(store, b, grant):
 
 
 def _metadata(store, tool, native, mine, b):
+    """Endpoint metadata for the caller. When only the endpoint moved (a restarted Claude
+    process, an updated Codex CLI) it is renewed in place, as refresh-claude / refresh-codex
+    do, so the generation, client and rooms survive."""
     if tool == 'claude':
-        return adapters.claude_metadata(native)          # the caller must be live; checked before any change
+        metadata = adapters.claude_metadata(native)       # the caller must be live; checked before any change
+        if mine and json.loads(mine['metadata']) != metadata:
+            store.refresh_endpoint(mine['id'], mine['generation'], metadata)
+        return metadata
     cli = b.get('cli')
     if not cli or not Path(cli).is_file():
         raise BridgeError('codex CLI not found')
+    if Path(cli).name.lower() not in adapters.CODEX_NAMES:
+        # A .cmd/.ps1 wrapper would pass peer text through a shell.
+        raise BridgeError('codex CLI must be the codex executable itself, not a wrapper script')
     metadata = {'cli': str(Path(cli).resolve()), 'codex_home': b.get('codex_home')}
     old = json.loads(mine['metadata']) if mine else {}
     if old.get('codex_home') != metadata['codex_home']:
@@ -222,8 +233,8 @@ def _metadata(store, tool, native, mine, b):
     if old.get('cli') and Path(old['cli']).resolve() == Path(cli).resolve():
         return old                                        # same CLI: keep the generation and rooms
     if old.get('cli'):
-        # The app updated its CLI (the old path may be gone): renew the path in place, as
-        # refresh-codex does, so the generation, client and rooms survive.
+        # The app updated its CLI (the old path may be gone): check it like refresh-codex.
+        adapters.verify_codex_cli(metadata['cli'])
         store.refresh_endpoint(mine['id'], mine['generation'], metadata)
     return metadata
 

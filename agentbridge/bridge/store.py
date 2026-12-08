@@ -18,7 +18,9 @@ def uid(prefix='m'):
 
 ROOM_MODES = ('off', 'read', 'auto')
 # Every reader of a binding gets its room mode; room_mode_chosen tells "never chosen" from 'off'.
-SESSION_SELECT = ("SELECT s.*, COALESCE(m.mode,'off') AS room_mode, m.mode IS NOT NULL AS room_mode_chosen "
+# Explicit columns: a database touched by a pre-release build may carry an old room_mode column.
+SESSION_SELECT = ('SELECT s.id, s.alias, s.tool, s.native_id, s.project, s.generation, s.enabled, s.metadata, '
+                  "COALESCE(m.mode,'off') AS room_mode, m.mode IS NOT NULL AS room_mode_chosen "
                   'FROM sessions s LEFT JOIN room_modes m ON m.session_id=s.id')
 PENDING_LIMIT = 50          # unconfirmed direct (M1) messages per receiver
 POST_PENDING_LIMIT = 200    # unconfirmed room copies per receiver, counted separately
@@ -60,6 +62,7 @@ class Store:
             -- No row means never chosen, which counts as 'off'.
             CREATE TABLE IF NOT EXISTS room_modes (
                 session_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS messages_by_receiver ON messages(receiver, kind, delivery);
             ''')
 
     @contextlib.contextmanager
@@ -132,7 +135,7 @@ class Store:
 
     def sessions(self):
         with self.connect() as c:
-            return [dict(r) for r in c.execute(SESSION_SELECT)]
+            return [dict(r) for r in c.execute(SESSION_SELECT + ' ORDER BY s.rowid')]
 
     def unbind(self, identity):
         with self.connect() as c:
