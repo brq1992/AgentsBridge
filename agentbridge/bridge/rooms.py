@@ -25,7 +25,7 @@ POST_TTL = 86400
 MAX_TEXT = 24576          # bytes of post text
 MAX_COPY = 32768          # bytes of one delivered copy (the M1 message body limit)
 HISTORY_BUDGET = 28000    # bytes of history in one join message or room-history answer
-HISTORY_ITEM = 4000       # characters kept per post in a join message
+HISTORY_ITEM = 4000       # characters kept per post in a join message or room-history list
 # ASCII-only look-behind: '请@codex' and '（@codex）' mention, an address like 'user@example.com' does not.
 MENTION = re.compile(r'(?<![A-Za-z0-9_@./-])@([A-Za-z0-9][A-Za-z0-9_./-]{0,127})', re.ASCII)
 POST_ID = re.compile(r'[A-Za-z0-9_-]{1,96}')
@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     closed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS room_members (
     room_id TEXT NOT NULL, session_id TEXT NOT NULL, generation TEXT NOT NULL,
-    joined_seq INTEGER NOT NULL, delivered_seq INTEGER NOT NULL, joined REAL NOT NULL, left_at REAL,
+    joined_seq INTEGER NOT NULL, delivered_seq INTEGER NOT NULL, failed_reported INTEGER NOT NULL DEFAULT 0,
+    joined REAL NOT NULL, left_at REAL,
     PRIMARY KEY(room_id, session_id));
 CREATE TABLE IF NOT EXISTS posts (
     sender TEXT NOT NULL, id TEXT NOT NULL, room_id TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -82,7 +83,8 @@ class Rooms:
             except BridgeError:
                 continue
             if s['generation'] == row['generation']:
-                members.append(s | {'joined_seq': row['joined_seq'], 'delivered_seq': row['delivered_seq']})
+                members.append(s | {'joined_seq': row['joined_seq'], 'delivered_seq': row['delivered_seq'],
+                                    'failed_reported': row['failed_reported']})
         return members
 
     def mine(self, c, actor):
@@ -125,10 +127,21 @@ class Rooms:
         return s
 
     def add_member(self, c, room_id, s, joined_seq, now):
-        c.execute('''INSERT INTO room_members VALUES(?,?,?,?,?,?,NULL)
+        c.execute('''INSERT INTO room_members(room_id,session_id,generation,joined_seq,delivered_seq,failed_reported,joined)
+            VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(room_id,session_id) DO UPDATE SET generation=excluded.generation,
-            joined_seq=excluded.joined_seq,delivered_seq=excluded.delivered_seq,joined=excluded.joined,left_at=NULL''',
-                  (room_id, s['id'], s['generation'], joined_seq, joined_seq, now))
+            joined_seq=excluded.joined_seq,delivered_seq=excluded.delivered_seq,
+            failed_reported=excluded.failed_reported,joined=excluded.joined,left_at=NULL''',
+                  (room_id, s['id'], s['generation'], joined_seq, joined_seq, self.failed_copies(c, room_id, s['id']), now))
+
+    def failed_copies(self, c, room_id, session_id):
+        """Copies of this room's posts that this member will never receive (expired or blocked)."""
+        c.execute("""UPDATE messages SET delivery='expired' WHERE receiver=? AND kind='post' AND received_at IS NULL
+            AND expires<=? AND delivery IN ('accepted','dispatched','submitted','delivery_uncertain')""",
+                  (session_id, time.time()))
+        return c.execute("""SELECT count(*) FROM messages WHERE receiver=? AND kind='post'
+            AND delivery IN ('expired','blocked') AND json_extract(body,'$.room')=?
+            AND json_extract(body,'$.seq') IS NOT NULL""", (session_id, room_id)).fetchone()[0]
 
     def create(self, c, actor, others, name=None, pair=False):
         if name is not None and (not isinstance(name, str) or not ROOM_NAME.fullmatch(name) or name.startswith('r_')):
@@ -157,8 +170,9 @@ class Rooms:
             ids = {m['id'] for m in self.active(c, row['id'])}
             if ids == {actor['id'], other['id']}:
                 return dict(row)
-            # A member was rebound or left: retire the key; a fresh pair room follows.
-            c.execute('UPDATE rooms SET pair_key=NULL WHERE id=?', (row['id'],))
+            # A member was rebound or left: retire the key (closing the room if it is now
+            # empty); a fresh pair room follows.
+            c.execute('UPDATE rooms SET pair_key=NULL,closed=? WHERE id=?', (int(len(ids) < 2), row['id']))
         return self.create(c, actor, [other], pair=True)
 
     def group_room(self, c, actor):
@@ -175,7 +189,15 @@ class Rooms:
         return getattr(self, 'op_' + op)(c, actor, args)
 
     def op_rooms(self, c, actor, args):
-        return [self.describe(c, r) for r in self.mine(c, actor)]
+        listed = []
+        for r in self.mine(c, actor):
+            members = self.active(c, r['id'])
+            if len(members) < 2:
+                # Everyone else left or re-bound: close it so dead rooms do not pile up.
+                c.execute('UPDATE rooms SET closed=1,pair_key=NULL WHERE id=?', (r['id'],))
+                continue
+            listed.append(self.describe(c, r, members))
+        return listed
 
     def op_room_create(self, c, actor, args):
         refs = args.get('members')
@@ -193,18 +215,22 @@ class Rooms:
         room = dict(c.execute('SELECT * FROM rooms WHERE id=?', (room['id'],)).fetchone())
         return self.describe(c, room) | {'left': True}
 
-    def history(self, c, room, last, since=0, seq=None, item_chars=None):
-        """Newest posts (oldest first) after `since`, within HISTORY_BUDGET bytes."""
+    def history(self, c, room, last, since=0, seq=None):
+        """Newest posts (oldest first) after `since`, within HISTORY_BUDGET bytes. A list clips
+        each post to HISTORY_ITEM characters (marked 'clipped'); seq= returns that one post whole
+        (at most MAX_TEXT, far below the frame limit)."""
         if seq is not None:
-            rows = c.execute('SELECT seq,sender_alias,origin,body FROM posts WHERE room_id=? AND seq=? AND seq>?',
-                             (room['id'], seq, since)).fetchall()
-        else:
-            rows = c.execute('''SELECT seq,sender_alias,origin,body FROM posts WHERE room_id=? AND seq>?
-                ORDER BY seq DESC LIMIT ?''', (room['id'], since, last)).fetchall()
+            row = c.execute('SELECT seq,sender_alias,origin,body FROM posts WHERE room_id=? AND seq=? AND seq>?',
+                            (room['id'], seq, since)).fetchone()
+            return ([{'seq': row['seq'], 'from': row['sender_alias'], 'origin': row['origin'], 'text': row['body']}]
+                    if row else []), False
+        rows = c.execute('''SELECT seq,sender_alias,origin,body FROM posts WHERE room_id=? AND seq>?
+            ORDER BY seq DESC LIMIT ?''', (room['id'], since, last)).fetchall()
         items, used, truncated = [], 0, False
         for r in rows:
-            text = r['body'] if item_chars is None else r['body'][:item_chars]
-            item = {'seq': r['seq'], 'from': r['sender_alias'], 'origin': r['origin'], 'text': text}
+            item = {'seq': r['seq'], 'from': r['sender_alias'], 'origin': r['origin'], 'text': r['body'][:HISTORY_ITEM]}
+            if len(r['body']) > HISTORY_ITEM:
+                item['clipped'] = True
             size = _size(item)
             if used + size > HISTORY_BUDGET:
                 truncated = True
@@ -224,11 +250,13 @@ class Rooms:
             raise BridgeError(f'--last must be 1-{HISTORY_MAX}')
         if seq is not None and (not isinstance(seq, int) or seq < 1):
             raise BridgeError('--seq must be a positive post number')
+        self.require_rooms(actor)
         me = next(m for m in self.active(c, room['id']) if m['id'] == actor['id'])
         posts, truncated = self.history(c, room, last, self.visible_from(me), seq)
         return self.describe(c, room) | {'posts': posts, 'truncated': truncated}
 
     def op_room_add(self, c, actor, args):
+        self.require_rooms(actor)
         room = self.resolve(c, actor, args.get('room'))
         member = self.target(c, actor, args.get('member'))
         members = self.active(c, room['id'])
@@ -239,7 +267,7 @@ class Rooms:
         self.add_member(c, room['id'], member, room['last_seq'], time.time())
         c.execute('UPDATE rooms SET pair_key=NULL WHERE id=?', (room['id'],))
         members = self.active(c, room['id'])
-        history, _ = self.history(c, room, HISTORY_ON_JOIN, item_chars=HISTORY_ITEM)
+        history, _ = self.history(c, room, HISTORY_ON_JOIN)
         body = json.dumps({'room': room['id'], 'name': room['name'], 'event': 'joined',
                            'added_by': actor['alias'], 'reply': False,
                            'members': [m['alias'] for m in members], 'history': history}, ensure_ascii=False)
@@ -318,11 +346,13 @@ class Rooms:
         seq = room['last_seq'] + 1
         roster = [m['alias'] for m in members]
         copies = []
+        failed = {m['id']: self.failed_copies(c, room['id'], m['id']) for m in others}
         for m in others:
             reply = (len(members) == 2 or m['id'] in addressed) and m.get('room_mode') == 'auto'
             body = json.dumps({'room': room['id'], 'name': room['name'], 'seq': seq, 'from': actor['alias'],
                                'origin': origin, 'reply': reply, 'members': roster,
-                               'missed': max(0, seq - m['delivered_seq'] - 1), 'text': text}, ensure_ascii=False)
+                               'missed': max(0, seq - m['delivered_seq'] - 1) + max(0, failed[m['id']] - m['failed_reported']),
+                               'text': text}, ensure_ascii=False)
             if len(body.encode('utf8')) > MAX_COPY:
                 raise BridgeError('post_too_large: with the room header the text exceeds the message limit; '
                                   'shorten it or split it (control characters count six bytes each)')
@@ -332,11 +362,12 @@ class Rooms:
             if m.get('room_mode') == 'off':
                 skipped.append({'to': m['alias'], 'reason': 'rooms_off'})
                 continue
-            sent, skip = self._deliver(c, actor, m, body, pid[:60] + '-' + _hash(actor['id'] + '|' + m['id'])[:16])
+            # The whole post ID goes into the hash: IDs sharing a long prefix stay distinct.
+            sent, skip = self._deliver(c, actor, m, body, pid[:60] + '-' + _hash(actor['id'] + '|' + m['id'] + '|' + pid)[:20])
             if sent:
                 delivered.append({'to': m['alias'], 'message_id': sent['id'], 'reply': reply})
-                c.execute('UPDATE room_members SET delivered_seq=? WHERE room_id=? AND session_id=?',
-                          (seq, room['id'], m['id']))
+                c.execute('UPDATE room_members SET delivered_seq=?,failed_reported=? WHERE room_id=? AND session_id=?',
+                          (seq, failed[m['id']], room['id'], m['id']))
             else:
                 skipped.append(skip)
         # The sender has its own post; it is not a gap for it.

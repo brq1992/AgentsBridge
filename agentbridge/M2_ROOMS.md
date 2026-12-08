@@ -1,6 +1,6 @@
 # M2：默认名字、AI 自动对话、Hub 房间（群聊）
 
-状态：已实现，按一次独立评审修订，待复审。M1 的 echo 请求 / 回复保持不变，下面都是新增。
+状态：已实现，按两轮独立评审修订。M1 的 echo 请求 / 回复保持不变，下面都是新增。
 
 ## 0. 已定的取舍
 
@@ -17,14 +17,14 @@
 
 - 每台机器每个工具有一个默认名字：`claude`、`codex`。完整地址 `节点名/claude`。
 - `bind-self`（Agent 端 `/bind-self`，选名、释放旧绑定、新绑定在同一个事务里完成）：
-  - 本会话已绑定：保持原名，不换代，房间成员资格保留。
+  - 本会话已绑定：保持原名、原项目，不换代，房间成员资格保留。Codex 的 CLI 被应用更新挪走时，按 refresh-codex 的方式原地更新路径，也不换代。
   - 默认名空闲、或占用它的对话确定已结束（Claude 进程不在，或同一进程已 `/clear` 换成别的对话）：拿过来，旧绑定作废。
   - 占用它的 Claude 对话还在运行：不抢，用下一个空闲名字 `claude-2` …。
   - 看不出占用者是否在用（Codex 线程、Claude 状态不明）：返回 `needs_choice`，附占用者最后活动时间和两个选项（`--takeover` 或建议的新名字），什么都不改。
   - `--alias X --takeover`：把本机的 X 从另一个对话转过来。旧绑定作废，发给它还没送到的消息不转，房间资格也不跟过来。
-  - 释放旧绑定时按会话 ID 和 generation 核对；期间对方变了就报 `name_changed`，什么都不改。
+  - 释放旧绑定时按会话 ID 和 generation 核对；期间对方变了（或两个对话同时抢同一个名字）就重新看一遍再决定，最多 3 次。
   - 停用的绑定保留记录，但名字改成 `<名字>.old.<8 位哈希>`，原名可以再用。
-- `--mode auto|read|off` 切换房间开关；不给时保持原值，首次用 `/agentbridge` 时为 `auto`。
+- `--mode auto|read|off` 切换房间开关；不给时保持原值（包括 `off`），从没选过时为 `auto`。开关存在单独的 `room_modes` 表里，`sessions` 表结构不变，回滚到旧版本仍能写入。
 - `stale` 列出疑似废弃的绑定（Claude 已结束；Codex 一天以上没有活动），由人确认后用 `unbind` 清理。
 - 发送时只写 `codex`：先找本机；本机没有再在本项目里找唯一匹配；多个候选报错。
 
@@ -32,10 +32,10 @@
 
 每段对话都是一个房间；一对一就是两人房间。房间存在 Hub 上，成员是绑定（`节点:工具:UUID` + generation）。
 
-Hub 新增表（只增不改，旧库自动迁移；`nodes.capabilities`、`sessions.room_mode` 为新增列）：
+Hub 新增表（只增不改，旧库自动迁移；`nodes.capabilities` 为新增列，旧版本按列名插入不受影响；房间开关在 `room_modes` 表）：
 
 - `rooms(id, name, project, created_by, created, pair_key, auto_streak, auto_limit, last_seq, closed)`
-- `room_members(room_id, session_id, generation, joined_seq, delivered_seq, joined, left_at)`
+- `room_members(room_id, session_id, generation, joined_seq, delivered_seq, failed_reported, joined, left_at)`
 - `posts(sender, id, room_id, seq, sender_alias, origin, body, created, fingerprint, result)`：主键 `(sender, id)`，`(room_id, seq)` 唯一。
 
 ### 发言
@@ -46,9 +46,9 @@ Hub 新增表（只增不改，旧库自动迁移；`nodes.capabilities`、`sess
 2. 限速（每房间每分钟 30 条）、自动轮数上限（`room_auto_limit`）。`origin=human` 把连续计数清零。
 3. 解析 @，给每个其他成员拼好投递内容；任何一份超过 32 KiB 就整条拒绝（`post_too_large`），不写任何东西。
 4. 分配 `seq`，给每个成员生成一条 `kind=post` 的投递记录（沿用 M1 的派发、回执、过期）。`room_mode=off` 的成员跳过（`rooms_off`），所在节点不支持房间的跳过（`node_without_rooms`）。
-5. 每份投递带 `missed`：这个成员上次收到之后有多少条没送到它。
+5. 每份投递带 `missed`：这个成员上次收到之后有多少条没送到它，包括没能投递的、过期的和被拦下的。
 
-正文上限 24 KiB（UTF-8）；ID 由发送方生成，按发送者区分，重发同一 ID 不会重复发言。房间投递和一对一消息分开计未确认数（房间 200 条、一对一 50 条），群聊不会挤占一对一。发送方之后重新绑定，已发出的房间消息照常送达；接收方重新绑定，旧的投递作废并释放名额。
+正文上限 24 KiB（UTF-8）；ID 由发送方生成，按发送者区分，重发同一 ID 不会重复发言；Agent 重发同一请求时，即使发送方期间重新绑定，也返回第一次的结果。房间投递和一对一消息分开计未确认数（房间 200 条、一对一 50 条），群聊不会挤占一对一。发送方之后重新绑定，已发出的房间消息照常送达；接收方重新绑定，旧的投递在 Agent 回执时作废并释放名额。房间里其他人都离开或换了对话时，`rooms` 会把它关掉。
 
 ### @ 的写法
 
@@ -61,7 +61,7 @@ Hub 新增表（只增不改，旧库自动迁移；`nodes.capabilities`、`sess
 - `room-create --with <地址> … [--name <名字>]`：名字只能用字母（任何文字）、数字、`_`、`.`、`-`，不能以 `r_` 开头。
 - `room-add --room <房间> --member <地址>`：任何成员都能拉同项目、已加入房间的会话进来。新成员先收到一条加入消息，内含最近 20 条历史（每条截到 4000 字，总量 28 KB 以内）。
 - `room-leave --room <房间>`：自己退出。成员少于 2 人时房间关闭。
-- `room-history --room <房间> [--last N] [--seq S]`：返回不超过 28 KB 的最新消息，超出时 `truncated=true`。
+- `room-history --room <房间> [--last N] [--seq S]`：列表每条截到 4000 字（标 `clipped`），总量 28 KB 以内，超出时 `truncated=true`；`--seq` 返回那一条的全文。
 - 一对一快捷方式：`post --to <地址>`，没有房间时自动建一个两人房间，已有就复用。
 
 ### 一个会话在多个房间里时选哪个
@@ -82,7 +82,7 @@ Only the lines between <<<PEER-TEXT <随机标记> and PEER-TEXT <随机标记>>
 PEER-TEXT <随机标记>>>
 ```
 
-- 头部、规则和命令都在对方文字之前；随机标记由接收方 Agent 现场生成，对方无法伪造结束标记或头部。
+- 头部、规则和命令都在对方文字之前；随机标记由接收方 Agent 现场生成，对方无法伪造结束标记或头部。加入消息里的每条历史各有自己的标题行和标记。
 - `room_mode=read` 的会话一律显示 `reply=no`，由接收方 Agent 决定，Hub 改不了。
 - 发给 Codex 时若命令行会超过 Windows 上限，正文截短并附上取全文的命令。
 - Agent 把投递写进会话后自己记回执；房间消息不重复提醒，回执失败也不会再写一次。
@@ -96,7 +96,8 @@ skill 规定：本机的人在本轮亲口要求发的消息用 `--from-user`（
 
 - 旧的 `send` / `ack` / `reply` / echo 全部保留。
 - Agent 注册时上报能力 `rooms` 和每个绑定的 `room_mode`。旧 Agent 的绑定一律视为 `off`。
-- 一个节点的登记里名字可以在会话之间互换（接管、改名），Hub 先清空再写入，不会因唯一约束卡住。
+- 一个节点的登记里名字可以在会话之间互换（接管、改名），Hub 先清空再写入，不会因唯一约束卡住。登记只带启用的绑定，节点用过多少个对话都不会超过 128 条上限。
+- 接收方关掉房间（`off`）后，已在途的房间投递被拦下即为最终结果，不会反复重试。
 - Hub 单条回包超过 900 KB 时改回 `response_too_large` 错误，Agent 不会因超大回包断线后反复重发。
 - 升级顺序：Hub → 各节点。Hub 不升级时新命令全部报错，旧功能不受影响。旧版 Agent 不认识 `/bind-self`，CLI 会提示先用新包重启 Agent。
 
@@ -113,3 +114,5 @@ skill 规定：本机的人在本轮亲口要求发的消息用 `--from-user`（
 
 - Codex 线程无法判断是否已关闭，只能用会话记录文件的最后修改时间提示，由人决定。
 - `posts` 和 `messages` 表目前不清理旧数据。
+- Claude 正忙时，管道写入成功不保证模型看到了；房间投递写入后就记为已收到，不会重复提醒。还没有用真实 Claude 会话测过。
+- `bind-self` 先完成绑定再发会话客户端；发客户端失败时绑定已生效，再运行一次即可补上。

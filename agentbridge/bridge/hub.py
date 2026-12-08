@@ -167,12 +167,13 @@ class HubStore(Store):
             mode = entry.get('room_mode', 'off')
             if mode not in ROOM_MODES:
                 raise BridgeError('invalid room mode')
-            c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata,room_mode)
-                VALUES(?,?,?,?,?,?,?,?,?)
+            c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET alias=excluded.alias,project=excluded.project,
-                generation=excluded.generation,enabled=excluded.enabled,room_mode=excluded.room_mode''',
+                generation=excluded.generation,enabled=excluded.enabled''',
                 (sid,node['label']+'/'+alias,tool,native,entry['project'],generation,
-                 int(bool(entry['enabled'])),json.dumps({'node_id':node['id']}),mode))
+                 int(bool(entry['enabled'])),json.dumps({'node_id':node['id']})))
+            self.set_room_mode(c,sid,mode)
         for s in c.execute('SELECT id,metadata FROM sessions').fetchall():
             if json.loads(s['metadata'])['node_id']==node['id'] and s['id'] not in seen:
                 c.execute('UPDATE sessions SET enabled=0 WHERE id=?', (s['id'],))
@@ -258,9 +259,17 @@ class HubStore(Store):
                 actor=None
                 if op in ('send','ack','reply','status')+rooms.ROOM_OPS:
                     actor=self._owned(c,node,args['actor'])
-                    if args.get('generation')!=actor['generation']:
-                        raise BridgeError('stale source binding generation')
                 cached=c.execute('SELECT * FROM rpc_results WHERE node_id=? AND request_id=?',(node_id,request_id)).fetchone()
+                if actor and not cached and args.get('generation')!=actor['generation']:
+                    if op=='ack':
+                        # A room copy for a binding that has since been rebound can never be
+                        # received; free its slot now (the generation is not checked for this).
+                        stale=c.execute("SELECT id FROM messages WHERE id=? AND kind='post' AND receiver=? AND received_at IS NULL",
+                                        (args.get('message_id'),actor['id'])).fetchone()
+                        if stale:
+                            c.execute("UPDATE messages SET delivery='blocked',error='binding revoked' WHERE id=?",(stale['id'],))
+                            return {'should_execute':False,'reason':'binding_revoked','kind':'post'}
+                    raise BridgeError('stale source binding generation')
                 if cached:
                     if cached['fingerprint']!=fingerprint:
                         raise BridgeError('RPC ID reused with different payload')

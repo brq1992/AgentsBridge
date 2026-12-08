@@ -17,6 +17,9 @@ def uid(prefix='m'):
 
 
 ROOM_MODES = ('off', 'read', 'auto')
+# Every reader of a binding gets its room mode; room_mode_chosen tells "never chosen" from 'off'.
+SESSION_SELECT = ("SELECT s.*, COALESCE(m.mode,'off') AS room_mode, m.mode IS NOT NULL AS room_mode_chosen "
+                  'FROM sessions s LEFT JOIN room_modes m ON m.session_id=s.id')
 PENDING_LIMIT = 50          # unconfirmed direct (M1) messages per receiver
 POST_PENDING_LIMIT = 200    # unconfirmed room copies per receiver, counted separately
 
@@ -52,11 +55,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS clients (
                 token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                 generation TEXT NOT NULL, directory TEXT UNIQUE NOT NULL);
+            -- M2: whether a binding takes part in rooms. A separate table, so the sessions
+            -- table keeps the shape older releases insert into (a rollback keeps working).
+            -- No row means never chosen, which counts as 'off'.
+            CREATE TABLE IF NOT EXISTS room_modes (
+                session_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
             ''')
-            if 'room_mode' not in {r['name'] for r in c.execute('PRAGMA table_info(sessions)')}:
-                # M2: whether a binding takes part in rooms. Existing bindings stay out ('off')
-                # until their own conversation opts in, so upgrading never exposes them.
-                c.execute("ALTER TABLE sessions ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'off'")
 
     @contextlib.contextmanager
     def connect(self):
@@ -79,7 +83,7 @@ class Store:
                   (time.time(), mid, event, json.dumps(detail or {}, ensure_ascii=False)))
 
     def _session(self, c, identity):
-        row = c.execute('SELECT * FROM sessions WHERE id=? OR alias=?', (identity, identity)).fetchone()
+        row = c.execute(SESSION_SELECT + ' WHERE s.id=? OR s.alias=?', (identity, identity)).fetchone()
         if not row or not row['enabled']:
             raise BridgeError('binding unavailable: ' + identity)
         return dict(row)
@@ -107,21 +111,28 @@ class Store:
                 generation = old['generation']
             else:
                 generation = uid('g')
-            mode = room_mode if room_mode is not None else (old['room_mode'] if old else 'off')
             try:
-                c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata,room_mode)
-                    VALUES(?,?,?,?,?,?,1,?,?)
+                c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata)
+                    VALUES(?,?,?,?,?,?,1,?)
                     ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, project=excluded.project,
-                    generation=excluded.generation, enabled=1, metadata=excluded.metadata,
-                    room_mode=excluded.room_mode''',
-                    (sid, alias, tool, native_id, project, generation, encoded, mode))
+                    generation=excluded.generation, enabled=1, metadata=excluded.metadata''',
+                    (sid, alias, tool, native_id, project, generation, encoded))
             except sqlite3.IntegrityError as e:
                 raise BridgeError('alias already bound; unbind/rename explicitly') from e
+            if room_mode is not None:
+                self.set_room_mode(c, sid, room_mode)
             return self._session(c, sid)
+
+    @staticmethod
+    def set_room_mode(c, session_id, mode):
+        if mode not in ROOM_MODES:
+            raise BridgeError('room mode must be one of ' + ', '.join(ROOM_MODES))
+        c.execute('INSERT INTO room_modes VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET mode=excluded.mode',
+                  (session_id, mode))
 
     def sessions(self):
         with self.connect() as c:
-            return [dict(r) for r in c.execute('SELECT * FROM sessions')]
+            return [dict(r) for r in c.execute(SESSION_SELECT)]
 
     def unbind(self, identity):
         with self.connect() as c:

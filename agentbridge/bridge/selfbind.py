@@ -23,7 +23,7 @@ from . import adapters
 from .store import ROOM_MODES, BridgeError
 
 DEFAULT_PROJECT = 'agentbridge-m0'
-ALIAS = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
+ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 PACKAGE = Path(__file__).resolve().parents[1]
 
 
@@ -167,44 +167,65 @@ def choose_alias(sessions, status_of, tool, native, alias=None, takeover=False):
 
 def bind_here(store, b, grant):
     """Agent side of bind-self: choose the name, release a holder and bind in one store
-    transaction, then grant the session client. Nothing changes when a check fails."""
+    transaction, then grant the session client. A failed check changes nothing; a failed
+    grant (after the bind committed) is repaired by running bind-self again."""
     tool, native = b.get('tool'), b.get('native_id')
     if tool not in ('claude', 'codex'):
         raise BridgeError('unsupported tool')
     native = str(uuid.UUID(native))
     alias = b.get('alias')
-    if alias is not None and not ALIAS.match(alias):
+    if alias is not None and not ALIAS.fullmatch(alias):
         raise BridgeError('alias must be 1-32 letters, digits, _ or -, starting with a letter or digit')
     mode = b.get('room_mode')
     if mode is not None and mode not in ROOM_MODES:
         raise BridgeError('room mode must be one of ' + ', '.join(ROOM_MODES))
-    sessions = store.sessions()
-    decision = choose_alias(sessions, holder_status, tool, native, alias, bool(b.get('takeover')))
-    if decision[0] == 'ask':
-        return {'needs_choice': True} | decision[1]
-    _, alias, release = decision
-    mine = next((s for s in sessions if s['enabled'] and s['tool'] == tool and s['native_id'] == native), None)
-    if tool == 'claude':
-        metadata = adapters.claude_metadata(native)          # the caller must be live; checked before any change
-    else:
-        cli = b.get('cli')
-        if not cli or not Path(cli).is_file():
-            raise BridgeError('codex CLI not found')
-        metadata = {'cli': str(Path(cli).resolve()), 'codex_home': b.get('codex_home')}
-        old = json.loads(mine['metadata']) if mine else {}
-        if (old.get('cli') and Path(old['cli']).resolve() == Path(cli).resolve()
-                and old.get('codex_home') == metadata['codex_home']):
-            metadata = old                                     # same CLI: keep the generation and rooms
-    if mode is None:
-        # Running /agentbridge in a conversation is its opt-in; keep a mode it chose before.
-        mode = mine['room_mode'] if mine and mine.get('room_mode') in ('read', 'auto') else 'auto'
-    session = store.bind(tool, native, alias, b.get('project') or DEFAULT_PROJECT, metadata, room_mode=mode,
-                         release=(release['id'], release['generation']) if release else None)
+    for attempt in range(3):
+        sessions = store.sessions()
+        decision = choose_alias(sessions, holder_status, tool, native, alias, bool(b.get('takeover')))
+        if decision[0] == 'ask':
+            return {'needs_choice': True} | decision[1]
+        _, chosen, release = decision
+        mine = next((s for s in sessions if s['enabled'] and s['tool'] == tool and s['native_id'] == native), None)
+        metadata = _metadata(store, tool, native, mine, b)
+        if mode is None:
+            # Running /agentbridge is this conversation's opt-in; a mode it chose earlier
+            # (including 'off') is kept, only "never chosen" becomes 'auto'.
+            mode = mine['room_mode'] if mine and mine['room_mode_chosen'] else 'auto'
+        # An existing binding keeps its project unless one is asked for explicitly.
+        project = b.get('project') or (mine['project'] if mine else default_project())
+        try:
+            session = store.bind(tool, native, chosen, project, metadata, room_mode=mode,
+                                 release=(release['id'], release['generation']) if release else None)
+            break
+        except BridgeError as e:
+            # Another conversation took the name between our look and our bind: look again.
+            if not str(e).startswith(('alias already bound', 'name_changed')) or attempt == 2 or alias:
+                raise
     grant({'identity': session['id'], 'directory': b['directory'], 'reader_sid': None})
-    result = {'alias': alias, 'generation': session['generation'], 'room_mode': session['room_mode']}
+    result = {'alias': chosen, 'generation': session['generation'], 'room_mode': session['room_mode'],
+              'project': session['project']}
     if release:
         result['released_from_other_conversation'] = release['alias']
     return result
+
+
+def _metadata(store, tool, native, mine, b):
+    if tool == 'claude':
+        return adapters.claude_metadata(native)          # the caller must be live; checked before any change
+    cli = b.get('cli')
+    if not cli or not Path(cli).is_file():
+        raise BridgeError('codex CLI not found')
+    metadata = {'cli': str(Path(cli).resolve()), 'codex_home': b.get('codex_home')}
+    old = json.loads(mine['metadata']) if mine else {}
+    if old.get('codex_home') != metadata['codex_home']:
+        return metadata
+    if old.get('cli') and Path(old['cli']).resolve() == Path(cli).resolve():
+        return old                                        # same CLI: keep the generation and rooms
+    if old.get('cli'):
+        # The app updated its CLI (the old path may be gone): renew the path in place, as
+        # refresh-codex does, so the generation, client and rooms survive.
+        store.refresh_endpoint(mine['id'], mine['generation'], metadata)
+    return metadata
 
 
 def stale_bindings(store, now=None):
@@ -229,7 +250,7 @@ def command_prefix(client, tool, native):
 
 def bind_self(state, alias=None, project=None, client_directory=None, takeover=False, room_mode=None,
               call=None, identity=None):
-    if alias is not None and not ALIAS.match(alias):
+    if alias is not None and not ALIAS.fullmatch(alias):
         raise BridgeError('alias must be 1-32 letters, digits, _ or -, starting with a letter or digit')
     if call is None:
         from .cli import call
@@ -237,7 +258,7 @@ def bind_self(state, alias=None, project=None, client_directory=None, takeover=F
     client = (Path(client_directory).resolve() if client_directory
               else default_client_directory(state, tool, native))
     body = {'actor': f'{tool}:{native}', 'context': {'cli_pid': os.getpid()}, 'tool': tool, 'native_id': native,
-            'alias': alias, 'takeover': takeover, 'project': project or default_project(),
+            'alias': alias, 'takeover': takeover, 'project': project,
             'room_mode': room_mode, 'directory': str(client)}
     if tool == 'codex':
         body.update(cli=shutil.which('codex'),
@@ -255,7 +276,7 @@ def bind_self(state, alias=None, project=None, client_directory=None, takeover=F
     network = Path(state) / 'network.json'
     label = json.loads(network.read_text(encoding='utf8')).get('label') if network.is_file() else None
     result = {'address': f"{label}/{bound['alias']}" if label else bound['alias'], 'tool': tool, 'session': native,
-              'project': body['project'], 'generation': bound.get('generation'), 'room_mode': bound.get('room_mode'),
+              'project': bound.get('project'), 'generation': bound.get('generation'), 'room_mode': bound.get('room_mode'),
               'client_directory': str(client), 'command_prefix': command_prefix(client, tool, native)}
     if bound.get('released_from_other_conversation'):
         result['released_from_other_conversation'] = bound['released_from_other_conversation']

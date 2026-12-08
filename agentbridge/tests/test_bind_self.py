@@ -153,12 +153,16 @@ class BindHere(unittest.TestCase):
         self.states[OTHER] = 'stopped'
         real_bind = self.store.bind
 
-        def racing_bind(*args, **kwargs):
-            real_bind('claude', OTHER, 'claude', 'agentbridge-m0', {'pid': 2})      # new generation meanwhile
-            return real_bind(*args, **kwargs)
-        with patch.object(self.store, 'bind', racing_bind), self.assertRaises(BridgeError) as caught:
-            self.bind(CLAUDE)
-        self.assertIn('name_changed', str(caught.exception))
+        def racing_bind(tool, native, *args, **kwargs):
+            if native == CLAUDE and not getattr(racing_bind, 'done', False):
+                racing_bind.done = True
+                real_bind('claude', OTHER, 'claude', 'agentbridge-m0', {'pid': 2})  # reopened meanwhile
+                self.states[OTHER] = 'running'
+            return real_bind(tool, native, *args, **kwargs)
+        with patch.object(self.store, 'bind', racing_bind):
+            r = self.bind(CLAUDE)
+        # The release was refused (name_changed); the second look sees it running and leaves it.
+        self.assertEqual(r['alias'], 'claude-2')
         self.assertEqual(self.names()[OTHER], ('claude', True))
 
     def test_unknown_holder_returns_a_choice_and_changes_nothing(self):
@@ -174,7 +178,32 @@ class BindHere(unittest.TestCase):
         self.bind(room_mode='read')
         self.assertEqual(self.bind()['room_mode'], 'read')
         self.assertEqual(self.bind(room_mode='off')['room_mode'], 'off')
-        self.assertEqual(self.bind()['room_mode'], 'auto')        # running /agentbridge again opts back in
+        self.assertEqual(self.bind()['room_mode'], 'off')         # re-running to recover the prefix keeps 'off'
+        self.assertEqual(self.bind(room_mode='auto')['room_mode'], 'auto')
+
+    def test_never_chosen_mode_becomes_auto(self):
+        self.store.bind('claude', CLAUDE, 'legacy', 'proj-x', {'pid': 1, 'native': CLAUDE})
+        r = self.bind()
+        self.assertEqual((r['alias'], r['room_mode']), ('legacy', 'auto'))
+
+    def test_existing_binding_keeps_its_project_and_generation(self):
+        legacy = self.store.bind('claude', CLAUDE, 'legacy', 'proj-x', {'pid': 1, 'native': CLAUDE})
+        r = self.bind()
+        self.assertEqual((r['project'], r['generation']), ('proj-x', legacy['generation']))
+
+    def test_concurrent_first_binds_both_succeed(self):
+        real_bind = self.store.bind
+        def racing_bind(tool, native, alias, *args, **kwargs):
+            if native == CLAUDE and not getattr(racing_bind, 'done', False):
+                racing_bind.done = True
+                real_bind('claude', OTHER, 'claude', 'agentbridge-m0', {'pid': 2})   # the other one wins
+            return real_bind(tool, native, alias, *args, **kwargs)
+        with patch.object(self.store, 'bind', racing_bind):
+            self.assertEqual(self.bind(CLAUDE)['alias'], 'claude-2')
+
+    def test_alias_with_trailing_newline_is_refused(self):
+        with self.assertRaises(BridgeError):
+            self.bind(alias='codex\n')
 
     def test_plain_bind_stays_out_of_rooms(self):
         self.store.bind('claude', OTHER, 'legacy', 'agentbridge-m0', {'pid': 1})
@@ -188,6 +217,12 @@ class BindHere(unittest.TestCase):
         spelled = str(cli).upper() if Path(str(cli).upper()).is_file() else str(cli)
         again = selfbind.bind_here(self.store, body | {'native_id': CODEX, 'cli': spelled}, self.grants.append)
         self.assertEqual(first['generation'], again['generation'])
+        updated = self.tmp / 'new' / 'codex.exe'                       # the app moved its CLI
+        updated.parent.mkdir()
+        updated.write_text('')
+        cli.unlink()
+        moved = selfbind.bind_here(self.store, body | {'native_id': CODEX, 'cli': str(updated)}, self.grants.append)
+        self.assertEqual(moved['generation'], first['generation'])
 
     def test_stale_bindings(self):
         self.bind(OTHER)

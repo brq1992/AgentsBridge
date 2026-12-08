@@ -13,7 +13,7 @@ import uuid
 
 from . import adapters
 from .rooms import CAPABILITY, ROOM_OPS
-from .store import BridgeError, uid
+from .store import SESSION_SELECT, BridgeError, uid
 
 
 def local_identity(state):
@@ -314,6 +314,8 @@ class RemoteAgent:
             for row in c.execute("SELECT * FROM net_jobs WHERE state='blocked'").fetchall():
                 m=json.loads(row['envelope'])
                 reports=history.get(m['id'],[])
+                if m.get('kind')=='post' and session['room_mode']=='off':
+                    continue                     # opted out of rooms: a post block is final, never retried
                 if (m['receiver']!=self.node_id+':'+local_id or m['receiver_gen']!=session['generation']
                     or m['project']!=session['project'] or m['expires']<=time.time()
                     or sorted(r['sequence'] for r in reports)!=list(range(1,row['sequence']+1))
@@ -445,7 +447,7 @@ class RemoteAgent:
             raise BridgeError('address required')
         if '/' in name or ':' in name:
             return name
-        if c.execute('SELECT 1 FROM sessions WHERE alias=? AND enabled=1',(name,)).fetchone():
+        if c.execute('SELECT 1 FROM sessions WHERE alias=? AND enabled=1 AND project=?',(name,project)).fetchone():
             return self.label+'/'+name
         matches=sorted(s['alias'] for s in self.directory if s['alias'].split('/',1)[-1]==name and s['project']==project)
         if len(matches)>1:
@@ -455,8 +457,11 @@ class RemoteAgent:
     def _snapshot(self):
         aliases=self.config.get('local_aliases')
         projects=set(self.config['projects'])
+        # Enabled bindings only: the Hub disables whatever is missing, and the snapshot stays
+        # under its 128-entry limit however many old conversations a node has had.
         return [{k:s[k] for k in ('tool','native_id','alias','project','generation','enabled','room_mode')}
-                for s in self.store.sessions() if s['project'] in projects and (not aliases or s['alias'] in aliases)]
+                for s in self.store.sessions() if s['enabled'] and s['project'] in projects
+                and (not aliases or s['alias'] in aliases)]
 
     def _exchange(self,ws,op,args,rid=None):
         rid=rid or uid('rpc')
@@ -647,7 +652,7 @@ class RemoteAgent:
                 current=c.execute('SELECT state FROM net_jobs WHERE id=?',(m['id'],)).fetchone()[0]
                 if current!='accepted':
                     continue
-                current_session=c.execute('SELECT * FROM sessions WHERE id=?',(local_id,)).fetchone()
+                current_session=c.execute(SESSION_SELECT+' WHERE s.id=?',(local_id,)).fetchone()
                 if (not current_session or not current_session['enabled'] or
                     current_session['generation']!=m['receiver_gen'] or current_session['project']!=m['project']
                     or (m.get('kind')=='post' and current_session['room_mode']=='off')

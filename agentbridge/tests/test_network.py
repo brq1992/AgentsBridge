@@ -175,6 +175,24 @@ class NetworkTests(unittest.TestCase):
         sent=b.forward('/send',{'actor':sb['id'],'to':'win-a/echo','body':'still connected','message_id':uid()})
         self.assertEqual(sent['delivery'],'accepted')
 
+    def test_snapshot_carries_only_enabled_bindings(self):
+        a,sa=self.agent('win-a',start=False)
+        for i in range(140):
+            other=a.store.bind('codex',str(uuid.uuid4()),f'old{i}','echo',{})
+            a.store.unbind(other['id'])
+        self.assertEqual([s['alias'] for s in a._snapshot()],['echo'])
+
+    def test_post_blocked_by_rooms_off_is_never_retried(self):
+        a,sa=self.agent('win-a',start=False)
+        a.store.bind('codex',sa['native_id'],'echo','echo',{},room_mode='off')
+        with a.store.connect() as c:
+            for mid,kind in (('m_post','post'),('m_request','request')):
+                envelope={'id':mid,'kind':kind,'receiver':a.node_id+':'+sa['id'],'receiver_gen':sa['generation'],
+                          'project':'echo','expires':time.time()+3600,'body':'x'}
+                c.execute("INSERT INTO net_jobs(id,envelope,state,sequence) VALUES(?,?,'blocked',1)",(mid,json.dumps(envelope)))
+                a._enqueue(c,'report',{'message_id':mid,'sequence':1,'phase':'blocked','error':None,'detail':None})
+        self.assertEqual(a.retry_preflight(sa['id']),['m_request'])
+
     def test_renotify_skips_only_room_posts(self):
         a,sa=self.agent('win-a',start=False)
         old=time.time()-3600

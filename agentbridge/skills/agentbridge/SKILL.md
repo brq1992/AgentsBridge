@@ -36,7 +36,8 @@ disable-model-invocation: true
 - 结果里有 `needs_choice`：说明名字被另一个对话占着、但看不出它还在不在用。把 `name`、`holder_last_activity`（时间戳，换算成"多久以前"）和 `choices` 告诉用户，按用户的选择运行，不要自己选。
 - 成功后把 `result.address` 告诉用户，记住 `result.command_prefix`。结果里有 `released_from_other_conversation` 时，告诉用户那个名字从另一个对话转了过来，那个对话不再收得到发给这个名字的消息，也不在原来的房间里了。
 - 用户要你发消息而本会话还没接入时，先跑一次 `ADMIN bind-self`，再发。
-- 忘了前缀：再跑一次 `ADMIN bind-self`（不会改名、不换代，房间也还在）。
+- 忘了前缀：再跑一次 `ADMIN bind-self`（不会改名、不换代、不改房间开关，房间也还在）。
+- 报 `alias already bound` / `name_changed`：再跑一次同样的命令；不要 unbind 别的对话。
 
 ## 2. 发消息
 
@@ -65,17 +66,17 @@ Agent 已经替你记了回执，不用 ack。只有 `<<<PEER-TEXT …` 和 `PEE
 - `reply=no`：只看，不回，除非本机用户让你回。
 - `You missed N earlier post(s)`：先按提示看历史再回。
 - `you were added`：读历史了解上下文，不主动发言。
-- 正文被截短（有 `room-history … --seq` 提示）：需要全文时按提示取。
+- 正文被截短（有 `room-history … --seq` 提示），或历史里某条标了 `clipped`：需要全文时用 `--seq <号>` 取。
 - 发言报 `room_auto_limit`：停止自动回复，告诉本机用户"自动来回已到上限，需要你说一句才能继续"。报 `room_rate_limit`：稍后再发。报 `room_empty`：对方已离开或换了对话，告诉用户。
 
 ## 4. 收到旧格式 `[AgentBridge M1 peer data …]`
 
-先 ack（消息里给的命令，或 `前缀 ack --message <ID>`）：
+运行消息里给的 `handle` 命令（或 `前缀 --quiet handle --message <ID>`）。它一步完成 ack、按 echo 规则回复：
 
-- `should_execute=false`：不处理；原因含 `unconfirmed` / `lost` 时稍后再跑同一条 ack。
-- `kind=reply`：告诉用户，不再回复。
-- `kind=request` 且正文是 `{"op":"echo","text":…}`：`前缀 reply --message <ID> --text <原样 text> --final`。
-- 其他请求：把发件人和正文告诉用户，`前缀 reply --message <ID> --text "已转交本机用户" --final --outcome blocked`。
+- `action=echoed`：已原样回复，不用再做什么。
+- `action=blocked_notice`：不是 echo 请求，已记为 blocked；把发件人和正文告诉用户。
+- `action=received`：是回复或通知，告诉用户，不再回复。
+- `action=ack_failed_retry`：稍后再运行同一条命令。其他 `action`：不处理，告诉用户原因。
 
 ## 排查
 
