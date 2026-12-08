@@ -109,6 +109,29 @@ class NetworkTests(unittest.TestCase):
             self.assertEqual(self.hub.status(m['id'])[0]['reply_delivery'],'received')
         self.assertTrue(self.delivered.empty())
 
+    def test_room_post_is_delivered_once_auto_acked_and_answerable(self):
+        a,sa=self.agent('win-a')
+        b,sb=self.agent('win-b')
+        self.wait_directory(a,2)
+        until(lambda:b.connected)
+        first=a.forward('/post',{'actor':sa['id'],'to':'win-b/echo','body':'房间你好','origin':'human'})
+        self.assertEqual(first['delivery'],'accepted')
+        delivered=self.delivered.get(timeout=6)
+        self.assertEqual(delivered[0]['id'],sb['id'])
+        self.assertIn('reply=yes',delivered[1])
+        self.assertIn('房间你好',delivered[1])
+        copy=first['delivered_to'][0]['message_id']
+        until(lambda:self.hub.status(copy)[0]['delivery']=='received')
+        rooms=b.forward('/rooms',{'actor':sb['id']})
+        self.assertEqual([r['room'] for r in rooms],[first['room']])
+        answer=b.forward('/post',{'actor':sb['id'],'room':first['room'],'body':'收到'})
+        delivered=self.delivered.get(timeout=6)
+        self.assertEqual(delivered[0]['id'],sa['id'])
+        self.assertIn('#2 from=win-b/echo',delivered[1])
+        until(lambda:self.hub.status(answer['delivered_to'][0]['message_id'])[0]['delivery']=='received')
+        time.sleep(0.5)
+        self.assertTrue(self.delivered.empty())     # auto-acked posts are never re-notified or re-injected
+
     def test_offline_outbox_is_persistent_and_reconnects(self):
         a,sa=self.agent('win-a',start=False)
         b,sb=self.agent('win-b')

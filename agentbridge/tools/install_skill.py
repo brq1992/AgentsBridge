@@ -19,8 +19,7 @@ def render(state, python=None):
     state = Path(state).resolve()
     values = {'{{PYTHON}}': Path(python or getattr(sys, '_base_executable', sys.executable)).as_posix(),
               '{{LAUNCHER}}': (PACKAGE / 'agentbridge.py').as_posix(),
-              '{{STATE}}': state.as_posix(),
-              '{{CLIENTS}}': (state.parent / 'clients').as_posix()}
+              '{{STATE}}': state.as_posix()}
     text = SOURCE.read_text(encoding='utf8')
     for key, value in values.items():
         text = text.replace(key, value)

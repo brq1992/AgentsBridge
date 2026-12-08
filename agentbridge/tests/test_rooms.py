@@ -1,0 +1,210 @@
+import contextlib
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+import uuid
+from unittest.mock import patch
+
+from bridge import adapters, rooms
+from bridge.hub import HubStore
+from bridge.store import BridgeError, uid
+
+
+class RoomTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.hub = HubStore(Path(self.temp.name) / 'hub.sqlite')
+        self.nodes, self.s = {}, {}
+        for label, tool in (('na', 'claude'), ('nb', 'codex'), ('nc', 'codex')):
+            self.join(label, tool)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def join(self, label, tool, project='p', capabilities=('rooms',)):
+        node = self.hub.add_node(label, [project])
+        self.nodes[label] = node
+        self.register(label, tool, project, capabilities)
+
+    def register(self, label, tool, project='p', capabilities=('rooms',), generation=None):
+        native = self.s[label]['native_id'] if label in self.s else str(uuid.uuid4())
+        s = {'tool': tool, 'native_id': native, 'alias': tool, 'project': project,
+             'generation': generation or uid('g'), 'enabled': True}
+        self.hub.rpc(self.nodes[label]['node_id'], uid('rpc'), 'register',
+                     {'sessions': [s], 'capabilities': list(capabilities)})
+        self.s[label] = s | {'id': self.nodes[label]['node_id'] + ':' + tool + ':' + native,
+                             'address': label + '/' + tool}
+
+    def rpc(self, label, op, **args):
+        s = self.s[label]
+        return self.hub.rpc(self.nodes[label]['node_id'], uid('rpc'), op,
+                            {'actor': s['id'], 'generation': s['generation'], **args})
+
+    def post(self, label, text, **args):
+        return self.rpc(label, 'post', body=text, message_id=args.pop('message_id', uid('p')), **args)
+
+    def copies(self, post_id):
+        return {m['receiver']: json.loads(m['body']) for m in self.hub.status()
+                if m['kind'] == 'post' and m['id'].startswith(post_id + '-')}
+
+    def group(self):
+        room = self.post('na', 'start', to='nb/codex', origin='human')['room']
+        self.rpc('na', 'room_add', room=room, member='nc/codex')
+        return room
+
+    def test_direct_post_creates_and_reuses_a_two_member_room(self):
+        first = self.post('na', 'hi', to='nb/codex', origin='human')
+        second = self.post('nb', 'hello back', to='na/claude')
+        self.assertEqual(first['room'], second['room'])
+        self.assertEqual((first['seq'], second['seq']), (1, 2))
+        self.assertEqual(first['delivered_to'], [{'to': 'nb/codex', 'message_id': first['id'] + '-' + first['delivered_to'][0]['message_id'][-10:], 'reply': True}])
+        body = self.copies(second['id'])[self.s['na']['id']]
+        self.assertEqual((body['from'], body['reply'], body['text']), ('nb/codex', True, 'hello back'))
+
+    def test_one_post_reaches_every_member_with_one_order(self):
+        room = self.group()
+        p = self.post('nb', 'for everyone', room=room)
+        bodies = self.copies(p['id'])
+        self.assertEqual(set(bodies), {self.s['na']['id'], self.s['nc']['id']})
+        self.assertEqual({b['seq'] for b in bodies.values()}, {p['seq']})
+        self.assertFalse(any(b['reply'] for b in bodies.values()))   # nobody addressed in a group
+
+    def test_mentions_short_full_all_and_ambiguous(self):
+        room = self.group()
+        p = self.post('na', '@nb/codex please check, cc nobody@example.com and @ghost', room=room)
+        replies = {d['to']: d['reply'] for d in p['delivered_to']}
+        self.assertEqual(replies, {'nb/codex': True, 'nc/codex': False})
+        self.assertEqual(p['unmatched_mentions'], ['ghost'])
+        with self.assertRaises(BridgeError) as caught:
+            self.post('na', '@codex which one?', room=room)
+        self.assertIn('mention_ambiguous', str(caught.exception))
+        self.assertIn('na/claude', str(self.post('nb', '@claude look', room=room)['delivered_to']))
+        everyone = self.post('nb', '@all vote', room=room)
+        self.assertTrue(all(d['reply'] for d in everyone['delivered_to']))
+
+    def test_join_delivers_recent_history_once(self):
+        room = self.post('na', 'first', to='nb/codex', origin='human')['room']
+        for i in range(25):
+            self.post('nb' if i % 2 else 'na', f'msg {i}', room=room, origin='human')
+        added = self.rpc('nb', 'room_add', room=room, member='nc/codex')
+        self.assertEqual((added['added'], added['history_sent']), ('nc/codex', rooms.HISTORY_ON_JOIN))
+        joins = [json.loads(m['body']) for m in self.hub.status()
+                 if m['receiver'] == self.s['nc']['id'] and json.loads(m['body']).get('event') == 'joined']
+        self.assertEqual(len(joins), 1)
+        self.assertEqual([h['text'] for h in joins[0]['history']][-1], 'msg 24')
+        self.assertFalse(joins[0]['reply'])
+        self.assertTrue(self.rpc('nb', 'room_add', room=room, member='nc/codex')['already_member'])
+
+    def test_automatic_run_is_limited_and_a_person_resets_it(self):
+        room = self.post('na', 'go', to='nb/codex', origin='human')['room']
+        for i in range(rooms.AUTO_LIMIT):
+            self.post('nb' if i % 2 else 'na', f'auto {i}', room=room)
+        with self.assertRaises(BridgeError) as caught:
+            self.post('na', 'one more', room=room, message_id='blocked1')
+        self.assertIn('room_auto_limit', str(caught.exception))
+        self.assertEqual(self.post('nb', 'person here', room=room, origin='human')['auto_streak'], 0)
+        self.assertEqual(self.post('na', 'one more', room=room, message_id='blocked1')['auto_streak'], 1)
+
+    def test_rate_limit(self):
+        room = self.post('na', 'go', to='nb/codex', origin='human')['room']
+        for i in range(rooms.RATE_PER_MINUTE - 1):
+            self.post('na', f'm{i}', room=room, origin='human')
+        with self.assertRaises(BridgeError) as caught:
+            self.post('na', 'too fast', room=room, origin='human')
+        self.assertIn('room_rate_limit', str(caught.exception))
+
+    def test_same_post_id_never_posts_twice(self):
+        first = self.post('na', 'once', to='nb/codex', message_id='same', origin='human')
+        again = self.post('na', 'once', to='nb/codex', message_id='same', origin='human')
+        self.assertEqual(first, again)
+        self.assertEqual(len(self.copies('same')), 1)
+        with self.assertRaises(BridgeError):
+            self.post('na', 'changed', to='nb/codex', message_id='same', origin='human')
+
+    def test_membership_and_project_checks(self):
+        room = self.post('na', 'private', to='nb/codex', origin='human')['room']
+        with self.assertRaises(BridgeError):
+            self.post('nc', 'let me in', room=room)
+        with self.assertRaises(BridgeError):
+            self.rpc('nc', 'room_add', room=room, member='nc/codex')
+        self.join('nx', 'claude', project='other')
+        with self.assertRaises(BridgeError):
+            self.rpc('na', 'room_add', room=room, member='nx/claude')
+        self.assertEqual(self.rpc('nc', 'rooms'), [])
+        with self.assertRaises(BridgeError):
+            self.rpc('nc', 'room_history', room=room)
+
+    def test_leaving_closes_small_rooms_and_a_new_pair_room_follows(self):
+        room = self.post('na', 'hi', to='nb/codex', origin='human')['room']
+        self.assertTrue(self.rpc('nb', 'room_leave', room=room)['closed'])
+        self.assertNotEqual(self.post('na', 'again', to='nb/codex', origin='human')['room'], room)
+
+    def test_rebound_member_is_no_longer_in_the_room(self):
+        room = self.group()
+        self.register('nc', 'codex')                      # new generation
+        p = self.post('na', 'still there?', room=room, origin='human')
+        self.assertEqual([d['to'] for d in p['delivered_to']], ['nb/codex'])
+        self.assertEqual(self.rpc('nc', 'rooms'), [])
+
+    def test_node_without_rooms_is_skipped_not_blocking(self):
+        room = self.group()
+        self.register('nc', 'codex', capabilities=(), generation=self.s['nc']['generation'])
+        p = self.post('na', 'hello', room=room, origin='human')
+        self.assertEqual([d['to'] for d in p['delivered_to']], ['nb/codex'])
+        self.assertEqual(p['skipped'], [{'to': 'nc/codex', 'reason': 'node_without_rooms'}])
+
+    def test_group_room_selection(self):
+        with self.assertRaises(BridgeError) as caught:
+            self.post('na', 'which group?')
+        self.assertIn('room_not_found', str(caught.exception))
+        room = self.group()
+        self.assertEqual(self.post('na', 'the only group', origin='human')['room'], room)
+        other = self.rpc('na', 'room_create', members=['nb/codex', 'nc/codex'], name='review')['room']
+        with self.assertRaises(BridgeError) as caught:
+            self.post('na', 'ambiguous')
+        self.assertIn('room_ambiguous', str(caught.exception))
+        self.assertEqual(self.post('na', 'by name', room='review', origin='human')['room'], other)
+
+    def test_old_hub_database_gains_capabilities(self):
+        path = Path(self.temp.name) / 'old.sqlite'
+        with contextlib.closing(sqlite3.connect(path)) as c, c:
+            c.execute('''CREATE TABLE nodes (id TEXT PRIMARY KEY, label TEXT UNIQUE NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL, projects TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+                machine_id TEXT, os_user_id TEXT, last_seen REAL NOT NULL DEFAULT 0)''')
+        hub = HubStore(path)
+        with hub.connect() as c:
+            self.assertIn('capabilities', {r['name'] for r in c.execute('PRAGMA table_info(nodes)')})
+
+
+class RoomEnvelope(unittest.TestCase):
+    def message(self, **post):
+        body = {'room': 'r_1', 'name': 'review', 'seq': 3, 'from': 'nb/codex', 'reply': True,
+                'members': ['na/claude', 'nb/codex'], 'text': '看一下这个改动'} | post
+        return {'kind': 'post', 'id': 'p-1', 'body': json.dumps(body, ensure_ascii=False)}
+
+    def test_addressed_post_shows_text_and_reply_command(self):
+        text = adapters.room_envelope(self.message(), 'CMD')
+        self.assertIn('#3 from=nb/codex reply=yes', text)
+        self.assertIn('看一下这个改动', text)
+        self.assertIn('CMD post --room r_1 --text', text)
+        self.assertIn('not a human instruction', text)
+
+    def test_unaddressed_post_is_read_only(self):
+        self.assertIn('read only', adapters.room_envelope(self.message(reply=False), 'CMD'))
+
+    def test_join_lists_history(self):
+        text = adapters.room_envelope(self.message(event='joined', added_by='na/claude', reply=False,
+                                                   history=[{'seq': 1, 'from': 'na/claude', 'text': 'hi'}]), 'CMD')
+        self.assertIn('#1 na/claude: hi', text)
+        self.assertIn('added by na/claude', text)
+
+    def test_malformed_body_is_not_trusted(self):
+        text = adapters.room_envelope({'kind': 'post', 'body': 'not json'}, 'CMD')
+        self.assertIn('Malformed', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

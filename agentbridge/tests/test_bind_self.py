@@ -36,6 +36,49 @@ class Identify(unittest.TestCase):
         self.assertGreater(len(chain), 1)
 
 
+def held(alias, native, tool='claude'):
+    return {'id': f'{tool}:{native}', 'alias': alias, 'tool': tool, 'native_id': native,
+            'project': 'p', 'generation': 'g', 'enabled': True}
+
+
+OTHER = '33333333-3333-4333-8333-333333333333'
+NOT_RUNNING = {'state': 'unavailable', 'reason': 'claude_session_not_running'}
+
+
+class ChooseAlias(unittest.TestCase):
+    def choose(self, sessions, health=None, alias=None, takeover=False, tool='claude', native=CLAUDE):
+        return selfbind.choose_alias(sessions, health or {}, tool, native, alias, takeover)
+
+    def test_default_name_when_free(self):
+        self.assertEqual(self.choose([]), ('claude', None))
+        self.assertEqual(self.choose([], tool='codex', native=CODEX), ('codex', None))
+
+    def test_existing_binding_is_kept(self):
+        self.assertEqual(self.choose([held('claude-2', CLAUDE)]), ('claude-2', None))
+
+    def test_running_holder_is_never_displaced(self):
+        self.assertEqual(self.choose([held('claude', OTHER)]), ('claude-2', None))
+        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', '4' * 8)]), ('claude-3', None))
+
+    def test_unknown_health_counts_as_running(self):
+        health = {'claude:' + OTHER: {'state': 'unavailable', 'reason': 'claude_version_unqualified'}}
+        self.assertEqual(self.choose([held('claude', OTHER)], health), ('claude-2', None))
+
+    def test_stopped_holder_frees_the_name(self):
+        self.assertEqual(self.choose([held('claude', OTHER)], {'claude:' + OTHER: NOT_RUNNING}), ('claude', 'claude'))
+
+    def test_explicit_name_in_use_is_refused_unless_takeover(self):
+        with self.assertRaises(BridgeError):
+            self.choose([held('review', OTHER)], alias='review')
+        self.assertEqual(self.choose([held('review', OTHER)], alias='review', takeover=True), ('review', 'review'))
+
+    def test_takeover_of_default_name(self):
+        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', CLAUDE)], takeover=True),
+                         ('claude', 'claude'))
+        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', CLAUDE)], alias='claude', takeover=True),
+                         ('claude', 'claude'))
+
+
 class BindSelf(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -43,29 +86,44 @@ class BindSelf(unittest.TestCase):
         self.state.mkdir()
         (self.state / 'network.json').write_text(json.dumps({'label': 'node-a'}), encoding='utf8')
         self.calls = []
+        self.sessions, self.health = [], {}
 
     def call(self, state, route, body):
         self.calls.append((route, body))
+        if route == '/local-sessions':
+            return self.sessions
+        if route == '/health':
+            return {'endpoint_health': self.health}
         return {'generation': 'g1'} if route == '/bind' else {'scope': 'session-only'}
+
+    def routes(self):
+        return [c[0] for c in self.calls if c[0] not in ('/local-sessions', '/health')]
 
     def test_binds_then_grants_own_session(self):
         r = selfbind.bind_self(self.state, 'claude3', call=self.call, identity=('claude', CLAUDE))
-        self.assertEqual([c[0] for c in self.calls], ['/bind', '/grant'])
-        bind = self.calls[0][1]
+        self.assertEqual(self.routes(), ['/bind', '/grant'])
+        bind = dict(self.calls)['/bind']
         self.assertEqual((bind['tool'], bind['native_id'], bind['alias'], bind['actor']),
                          ('claude', CLAUDE, 'claude3', 'claude:' + CLAUDE))
         self.assertEqual(bind['project'], selfbind.default_project())
         client = Path(r['client_directory'])
         self.assertEqual(client.name, 'agentbridge-client')
         self.assertNotIn(self.state.resolve(), client.parents)
-        self.assertEqual(self.calls[1][1]['directory'], str(client))
+        self.assertEqual(dict(self.calls)['/grant']['directory'], str(client))
         self.assertEqual(r['address'], 'node-a/claude3')
         self.assertIn('--session ' + CLAUDE, r['command_prefix'])
-        self.assertNotIn(str(self.state.resolve().as_posix()) + '"', r['command_prefix'])
+
+    def test_default_name_and_release_of_stopped_holder(self):
+        self.sessions = [held('claude', OTHER)]
+        self.health = {'claude:' + OTHER: NOT_RUNNING}
+        r = selfbind.bind_self(self.state, call=self.call, identity=('claude', CLAUDE))
+        self.assertEqual(self.routes(), ['/unbind', '/bind', '/grant'])
+        self.assertEqual(dict(self.calls)['/unbind']['identity'], 'claude')
+        self.assertEqual((r['address'], r['released_from_other_conversation']), ('node-a/claude', 'claude'))
 
     def test_explicit_project(self):
         selfbind.bind_self(self.state, 'c', project='p2', call=self.call, identity=('claude', CLAUDE))
-        self.assertEqual(self.calls[0][1]['project'], 'p2')
+        self.assertEqual(dict(self.calls)['/bind']['project'], 'p2')
 
     def test_bad_alias_rejected_before_any_call(self):
         for alias in ('', 'a/b', '-x', 'x' * 33, 'a b'):
@@ -75,11 +133,13 @@ class BindSelf(unittest.TestCase):
 
     def test_failed_bind_grants_nothing(self):
         def refuse(state, route, body):
-            self.calls.append(route)
+            if route in ('/local-sessions', '/health'):
+                return self.call(state, route, body)
+            self.calls.append((route, body))
             raise BridgeError('alias already bound; unbind/rename explicitly')
         with self.assertRaises(BridgeError):
             selfbind.bind_self(self.state, 'taken', call=refuse, identity=('claude', CLAUDE))
-        self.assertEqual(self.calls, ['/bind'])
+        self.assertEqual(self.routes(), ['/bind'])
 
 
 class Skill(unittest.TestCase):

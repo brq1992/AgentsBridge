@@ -12,6 +12,7 @@ import time
 import uuid
 
 from . import adapters
+from .rooms import CAPABILITY, ROOM_OPS
 from .store import BridgeError, uid
 
 
@@ -224,7 +225,7 @@ class RemoteAgent:
         sent=[]
         with self.store.connect() as c:
             rows=[dict(r) for r in c.execute("""SELECT id,envelope,notified_at,notify_count FROM net_jobs
-                WHERE state='submitted' AND notified_at IS NOT NULL AND notify_count<?""",(len(self.RENOTIFY_AFTER),))]
+                WHERE state='submitted' AND notified_at IS NOT NULL AND auto_ack IS NULL AND notify_count<?""",(len(self.RENOTIFY_AFTER),))]
         for row in rows:
             m=json.loads(row['envelope'])
             if m.get('expires',0)<=now or now-row['notified_at']<self.RENOTIFY_AFTER[row['notify_count']]:
@@ -272,7 +273,7 @@ class RemoteAgent:
         now=now or time.time()
         with self.store.connect() as c:
             rows=c.execute("""SELECT id,notified_at,notify_count,last_receipt,renotify_state FROM net_jobs
-                WHERE state='submitted' AND notified_at IS NOT NULL AND notified_at<?""",(now-after,)).fetchall()
+                WHERE state='submitted' AND notified_at IS NOT NULL AND auto_ack IS NULL AND notified_at<?""",(now-after,)).fetchall()
         return [{'message_id':r['id'],'age_seconds':int(now-r['notified_at']),'renotified':r['notify_count'],'renotify_state':r['renotify_state'],
                  'last_receipt':json.loads(r['last_receipt']) if r['last_receipt'] else None} for r in rows]
 
@@ -336,7 +337,7 @@ class RemoteAgent:
         if path=='/status' and not b.get('message_id'):
             return self.status()
         op=path.removeprefix('/')
-        if op not in ('send','ack','reply','status'):
+        if op not in ('send','ack','reply','status')+ROOM_OPS:
             raise BridgeError('unsupported network operation')
         if op=='ack' and not self.connected:
             return {'should_execute':False,'reason':'hub_unavailable_no_claim'}
@@ -344,7 +345,8 @@ class RemoteAgent:
             actor=self.store._session(c,b['actor'])
             if self.config.get('local_aliases') and actor['alias'] not in self.config['local_aliases']:
                 raise BridgeError('binding not enrolled for network use')
-            args={k:v for k,v in b.items() if k in ('body','message_id','ttl','outcome','context','to')}
+            args={k:v for k,v in b.items() if k in ('body','message_id','ttl','outcome','context','to',
+                                                    'room','member','members','name','origin','last')}
             args['actor']=self.node_id+':'+actor['id']
             args['generation']=actor['generation']
             if op=='send':
@@ -355,10 +357,19 @@ class RemoteAgent:
                     raise BridgeError('body exceeds 32 KiB UTF-8')
                 args['message_id']=args.get('message_id') or uid()
                 args['expires_at']=time.time()+ttl
-                # Existing local aliases remain usable; remote aliases explicitly include a node label.
-                local=c.execute('SELECT alias FROM sessions WHERE alias=? AND enabled=1',(args['to'],)).fetchone()
-                if local:
-                    args['to']=self.label+'/'+args['to']
+                args['to']=self.address(c,args['to'])
+            if op=='post':
+                if not isinstance(args.get('body'),str) or len(args['body'].encode('utf8'))>32768:
+                    raise BridgeError('body exceeds 32 KiB UTF-8')
+                args['message_id']=args.get('message_id') or uid('p')
+                if args.get('to'):
+                    args['to']=self.address(c,args['to'])
+            if op=='room_add':
+                args['member']=self.address(c,args.get('member'))
+            if op=='room_create':
+                if not isinstance(args.get('members'),list):
+                    raise BridgeError('members must be a list')
+                args['members']=[self.address(c,m) for m in args['members']]
             rid=None
             nonce=b.get('claim_nonce') if op=='ack' else None
             if nonce is not None and (not isinstance(nonce,str) or not 8<=len(nonce)<=64 or not nonce.isalnum()):
@@ -377,9 +388,11 @@ class RemoteAgent:
                 elif previous:
                     rid=previous['id']
             if rid is None:
-                rid=self._enqueue(c,op,args,time.time()+10 if op in ('ack','status') else None)
+                # Reads and room management answer now or fail; send/post stay durable in the outbox.
+                waits=op in ('ack','status','rooms','room_history','room_create','room_add','room_leave')
+                rid=self._enqueue(c,op,args,time.time()+10 if waits else None)
         self.wake.set()
-        deadline=time.monotonic()+(12 if op in ('ack','status') else 2)
+        deadline=time.monotonic()+(12 if op in ('ack','status','rooms','room_history','room_create','room_add','room_leave') else 2)
         # Once transmitted ('sending'), the Hub may already have committed the claim; keep
         # waiting for its answer, but always return well before the CLI timeout
         # (cli.ACK_TIMEOUT) so a slow Hub never turns into a lost local response.
@@ -410,8 +423,24 @@ class RemoteAgent:
         if op=='ack':
             return {'should_execute':False,'reason':'claim_unconfirmed_do_not_execute','operation_id':rid,
                     'retry':'run the same ack again later; a claim that reaches the Hub is returned once'}
+        if op in ROOM_OPS and op!='post':
+            # A transmitted operation may still apply (it is resent with the same RPC ID).
+            raise BridgeError('hub_unavailable: the Hub has not answered yet; check the result later with rooms')
         return {'id':args.get('message_id'),'operation_id':rid,'delivery':'local_pending',
                 'note':'durable on this Agent; not yet confirmed by Hub'}
+
+    def address(self,c,name):
+        """A bare alias means this node's session first, else the single directory match."""
+        if not isinstance(name,str) or not name:
+            raise BridgeError('address required')
+        if '/' in name or ':' in name:
+            return name
+        if c.execute('SELECT 1 FROM sessions WHERE alias=? AND enabled=1',(name,)).fetchone():
+            return self.label+'/'+name
+        matches=sorted(s['alias'] for s in self.directory if s['alias'].split('/',1)[-1]==name)
+        if len(matches)>1:
+            raise BridgeError('address_ambiguous: '+name+' matches '+', '.join(matches)+'; use node/alias')
+        return matches[0] if matches else name
 
     def _snapshot(self):
         aliases=self.config.get('local_aliases')
@@ -455,7 +484,7 @@ class RemoteAgent:
                         snapshot=self._snapshot()
                         encoded=json.dumps(snapshot,sort_keys=True)
                         if encoded!=previous:
-                            self._success(ws,'register',{'sessions':snapshot})
+                            self._success(ws,'register',{'sessions':snapshot,'capabilities':[CAPABILITY]})
                             previous=encoded
                         with self.store.connect() as c:
                             operations=[dict(r) for r in c.execute("SELECT * FROM net_ops WHERE state IN ('pending','sending') ORDER BY seq LIMIT 32")]
@@ -521,9 +550,9 @@ class RemoteAgent:
         c.execute("UPDATE net_ops SET handed=1,consumed_by='agent_auto_ack' WHERE id=?",(operation['id'],))
         result=response.get('result') if isinstance(response.get('result'),dict) else {}
         reason=str(result.get('reason') or '')
-        if response.get('ok') and result.get('kind')=='reply' and not reason:
+        if response.get('ok') and result.get('kind') in ('reply','post') and not reason:
             c.execute("UPDATE net_jobs SET state='received',auto_ack='agent_received' WHERE id=?",(mid,))
-        elif response.get('ok') and reason=='already_received' and result.get('kind')=='reply':
+        elif response.get('ok') and reason=='already_received' and result.get('kind') in ('reply','post'):
             c.execute("UPDATE net_jobs SET state='received',auto_ack='already_received' WHERE id=?",(mid,))
         elif response.get('ok'):
             terminal='expired' if reason=='expired' else 'blocked'
@@ -533,8 +562,14 @@ class RemoteAgent:
             c.execute("UPDATE net_jobs SET state='expired',auto_ack='expired_unsent',error=? WHERE id=?",
                       (json.dumps({'reason':'reply expired before the agent ack was sent'}),mid))
         else:
+            failure='failed:'+str(response.get('error') or 'unknown')[:60]
+            kind=c.execute("SELECT json_extract(envelope,'$.kind') FROM net_jobs WHERE id=?",(mid,)).fetchone()
+            if kind and kind[0]=='post':
+                # Already written into the session: record the failed receipt, never re-inject.
+                c.execute("UPDATE net_jobs SET auto_ack=? WHERE id=? AND state!='received'",(failure,mid))
+                return
             c.execute("UPDATE net_jobs SET state='accepted',auto_ack=? WHERE id=? AND state!='received'",
-                      ('failed:'+str(response.get('error') or 'unknown')[:60],mid))
+                      (failure,mid))
             self.wake.set()
 
     def expire_auto_acks(self,now=None):
@@ -649,4 +684,10 @@ class RemoteAgent:
                 if phase=='submitted':
                     c.execute('UPDATE net_jobs SET notified_at=?,last_receipt=? WHERE id=?',
                               (time.time(),json.dumps(detail.get('receipt')) if isinstance(detail,dict) else None,m['id']))
+                    if m.get('kind')=='post':
+                        # A room post grants nothing to execute; once it is in the session the
+                        # Agent records the receipt itself, so the model spends no tool call on it.
+                        self._enqueue(c,'ack',{'message_id':m['id'],'actor':m['receiver'],'generation':m['receiver_gen'],
+                                               'context':{'auto_ack':'agent'}},m['expires'])
+                        c.execute("UPDATE net_jobs SET auto_ack='queued' WHERE id=?",(m['id'],))
             self.wake.set()

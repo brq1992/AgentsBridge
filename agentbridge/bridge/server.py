@@ -10,7 +10,10 @@ import threading
 import time
 
 from . import adapters
+from .rooms import ROOM_OPS
 from .store import BridgeError, Store
+
+ROOM_PATHS = tuple("/" + op for op in ROOM_OPS)
 
 
 def write_client_config(path, data):
@@ -133,9 +136,10 @@ def run(state, hub_config=None):
 
     def handle(path, b, principal=None):
         if principal:
-            if path not in ('/health', '/send', '/ack', '/ack-receipt', '/reply', '/status', '/sessions'):
+            if path not in ('/health', '/send', '/ack', '/ack-receipt', '/reply', '/status', '/sessions') + ROOM_PATHS:
                 raise BridgeError('session capability cannot perform administrative operations')
-            if path in ('/send', '/ack', '/ack-receipt', '/reply') or (remote and path == '/status' and b.get('message_id')):
+            if (path in ('/send', '/ack', '/ack-receipt', '/reply') + ROOM_PATHS
+                    or (remote and path == '/status' and b.get('message_id'))):
                 if b.get('actor') != principal['id']:
                     raise BridgeError('session capability cannot impersonate another binding')
             if path == '/sessions':
@@ -185,8 +189,14 @@ def run(state, hub_config=None):
             if not remote:
                 raise BridgeError('claim receipts exist only in M1 network mode')
             return remote.receipt(b)
-        if remote and path in ('/sessions', '/send', '/ack', '/reply', '/status'):
+        if remote and path in ('/sessions', '/send', '/ack', '/reply', '/status') + ROOM_PATHS:
             return remote.forward(path, b, principal)
+        if path in ROOM_PATHS:
+            raise BridgeError('rooms need the M1 network Agent (agent-start --hub-config)')
+        if path == '/local-sessions':
+            # Administrator view of this node's own bindings (bind-self picks names from it).
+            return [{k: x[k] for k in ('id', 'alias', 'tool', 'native_id', 'project', 'generation', 'enabled')}
+                    for x in store.sessions()]
         if path == '/discover':
             return adapters.discover_claude()
         if path == '/refresh-claude':

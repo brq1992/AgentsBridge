@@ -67,7 +67,9 @@ def claim(state, body, ack_timeout=ACK_TIMEOUT, receipt_attempts=3):
 
 
 QUIET_KEYS = ('id', 'action', 'should_execute', 'kind', 'delivery', 'outcome', 'final', 'reason', 'error',
-              'reply_delivery', 'auto_ack', 'reply_auto_ack')
+              'reply_delivery', 'auto_ack', 'reply_auto_ack', 'room', 'seq', 'auto_streak')
+ROOM_COMMANDS = {'post': '/post', 'rooms': '/rooms', 'room-create': '/room_create', 'room-add': '/room_add',
+                 'room-leave': '/room_leave', 'room-history': '/room_history'}
 
 
 def quiet(result):
@@ -87,7 +89,7 @@ def handle_message(state, body):
     claimed = claim(state, dict(body))
     if not claimed.get('should_execute'):
         reason = str(claimed.get('reason') or '')
-        if claimed.get('kind') in ('reply', 'notice', 'progress') and not reason:
+        if claimed.get('kind') in ('reply', 'notice', 'progress', 'post') and not reason:
             action = 'received'                 # ack recorded; nothing to execute
         elif reason in ('claim_already_received',):
             action = 'already_received'
@@ -152,7 +154,9 @@ def main():
     bind.add_argument('--cli', default=shutil.which('codex'))
     bind.add_argument('--codex-home', default=os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
     bind_self = sub.add_parser('bind-self', help='Bind the calling conversation itself (identity detected) and grant its client')
-    bind_self.add_argument('--alias', required=True)
+    bind_self.add_argument('--alias', help='Default: keep the current name, else claude/codex, else claude-2 ...')
+    bind_self.add_argument('--takeover', action='store_true',
+                           help='Move --alias (or the default name) here from another conversation on this node')
     bind_self.add_argument('--project', help='Default: site.json "project", else agentbridge-m0')
     bind_self.add_argument('--client-directory', help='Default: <state parent>/clients/<alias>/agentbridge-client')
     unbind = sub.add_parser('unbind')
@@ -184,6 +188,28 @@ def main():
     handle.add_argument('--message', required=True)
     ack = sub.add_parser('ack')
     ack.add_argument('--message', required=True)
+    post = sub.add_parser('post', help='Post once to a room; every member receives it')
+    target = post.add_mutually_exclusive_group()
+    target.add_argument('--to', help='Two-member room with this address (created if missing)')
+    target.add_argument('--room', help='Room ID or name; omitted with --to = your only group room')
+    post_body = post.add_mutually_exclusive_group(required=True)
+    post_body.add_argument('--text')
+    post_body.add_argument('--body-file')
+    post.add_argument('--id', help='Post ID; resending the same ID never posts twice')
+    post.add_argument('--from-user', action='store_true',
+                      help='The local person asked for this post (resets the automatic-reply count)')
+    sub.add_parser('rooms', help='Rooms this session is in')
+    room_create = sub.add_parser('room-create')
+    room_create.add_argument('--with', dest='members', action='append', required=True)
+    room_create.add_argument('--name')
+    room_add = sub.add_parser('room-add')
+    room_add.add_argument('--room', required=True)
+    room_add.add_argument('--member', required=True)
+    room_leave = sub.add_parser('room-leave')
+    room_leave.add_argument('--room', required=True)
+    room_history = sub.add_parser('room-history')
+    room_history.add_argument('--room', required=True)
+    room_history.add_argument('--last', type=int, default=20)
     status = sub.add_parser('status')
     status.add_argument('--message')
     args = p.parse_args()
@@ -210,21 +236,22 @@ def main():
             from .selfbind import bind_self
             if args.tool or args.session:
                 raise BridgeError('bind-self detects the calling conversation; use bind for any other session')
-            result = bind_self(args.state, args.alias, args.project, args.client_directory)
+            result = bind_self(args.state, args.alias, args.project, args.client_directory, args.takeover)
             print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
             return
         tool = args.tool or ('codex' if os.environ.get('CODEX_THREAD_ID') else None)
         native = args.session or (os.environ.get('CODEX_THREAD_ID') if tool == 'codex' else None)
-        if args.command in ('send', 'ack', 'reply', 'bind', 'handle') and (not tool or not native):
+        if args.command in ('send', 'ack', 'reply', 'bind', 'handle', *ROOM_COMMANDS) and (not tool or not native):
             raise BridgeError('native tool/session identity is required')
         context = {'codex_thread_id': os.environ.get('CODEX_THREAD_ID'), 'cli_pid': os.getpid()}
-        if tool == 'codex' and args.command in ('send', 'ack', 'reply', 'handle') and context['codex_thread_id'] and context['codex_thread_id'] != native:
+        if (tool == 'codex' and args.command in ('send', 'ack', 'reply', 'handle', *ROOM_COMMANDS)
+                and context['codex_thread_id'] and context['codex_thread_id'] != native):
             raise BridgeError('explicit Codex session differs from calling CODEX_THREAD_ID')
         body = {'actor': f'{tool}:{native}', 'context': context}
         routes = {'doctor': '/health', 'discover': '/discover', 'list': '/sessions', 'unbind': '/unbind',
                   'stop': '/stop', 'bind': '/bind', 'send': '/send', 'ack': '/ack', 'reply': '/reply', 'status': '/status',
                   'grant-client': '/grant', 'refresh-claude': '/refresh-claude',
-                  'refresh-codex': '/refresh-codex', 'qualify-claude': '/qualify-claude'}
+                  'refresh-codex': '/refresh-codex', 'qualify-claude': '/qualify-claude', **ROOM_COMMANDS}
         if args.command == 'bind':
             body.update(tool=tool, native_id=native, alias=args.alias, project=args.project,
                         cli=args.cli, codex_home=args.codex_home)
@@ -240,6 +267,18 @@ def main():
             body['body'] = Path(args.body_file).read_text(encoding='utf-8-sig') if args.body_file else args.text
         if args.command == 'send':
             body.update(to=args.to, message_id=args.id, ttl=args.ttl)
+        if args.command == 'post':
+            body.update(body=Path(args.body_file).read_text(encoding='utf-8-sig') if args.body_file else args.text,
+                        message_id=args.id, to=args.to, room=args.room,
+                        origin='human' if args.from_user else 'ai')
+        if args.command == 'room-create':
+            body.update(members=args.members, name=args.name)
+        if args.command in ('room-add', 'room-leave', 'room-history'):
+            body['room'] = args.room
+        if args.command == 'room-add':
+            body['member'] = args.member
+        if args.command == 'room-history':
+            body['last'] = args.last
         if args.command in ('ack', 'reply', 'status', 'handle'):
             body['message_id'] = args.message
         if args.command == 'reply':

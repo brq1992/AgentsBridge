@@ -106,9 +106,46 @@ def default_project():
     return DEFAULT_PROJECT
 
 
-def default_client_directory(state, alias):
-    """Outside the private state and outside any repository: <state parent>/clients/<alias>/agentbridge-client."""
-    return Path(state).resolve().parent / 'clients' / alias / 'agentbridge-client'
+def default_client_directory(state, tool, native):
+    """One folder per conversation, outside the private state and outside any repository."""
+    return Path(state).resolve().parent / 'clients' / f'{tool}-{native[:8]}' / 'agentbridge-client'
+
+
+def running(session, health):
+    """Only a definite 'not running' frees a name; unknown or unhealthy counts as in use."""
+    entry = health.get(session['id']) or {}
+    return not (entry.get('state') == 'unavailable' and entry.get('reason') == 'claude_session_not_running')
+
+
+def choose_alias(sessions, health, tool, native, alias=None, takeover=False):
+    """(alias, alias_to_release). No alias: keep this conversation's binding, else the tool's
+    default name, else the next free numbered name. A name held by another conversation is
+    released only with takeover or when that conversation is definitely not running."""
+    live = [s for s in sessions if s['enabled']]
+    mine = [s for s in live if s['tool'] == tool and s['native_id'] == native]
+    if alias is None and mine and not takeover:
+        return mine[0]['alias'], None
+    base = alias or tool
+
+    def holder(name):
+        return next((s for s in live if s['alias'] == name), None)
+
+    h = holder(base)
+    if h is None or (h['tool'] == tool and h['native_id'] == native):
+        return base, None
+    if takeover or not running(h, health):
+        return base, h['alias']
+    if alias is not None:
+        raise BridgeError(f'alias_in_use: {base} belongs to another running conversation; '
+                          'choose another name or pass --takeover')
+    for n in range(2, 100):
+        name = f'{base}-{n}'
+        h = holder(name)
+        if h is None:
+            return name, None
+        if not running(h, health):
+            return name, h['alias']
+    raise BridgeError('no free name; pass --alias')
 
 
 def command_prefix(client, tool, native):
@@ -117,26 +154,37 @@ def command_prefix(client, tool, native):
     return f'"{python}" "{launcher}" --state "{Path(client).as_posix()}" --tool {tool} --session {native}'
 
 
-def bind_self(state, alias, project=None, client_directory=None, call=None, identity=None):
-    if not ALIAS.match(alias or ''):
+def bind_self(state, alias=None, project=None, client_directory=None, takeover=False, call=None, identity=None):
+    if alias is not None and not ALIAS.match(alias):
         raise BridgeError('alias must be 1-32 letters, digits, _ or -, starting with a letter or digit')
     if call is None:
         from .cli import call
     tool, native = identity or identify()
     project = project or default_project()
-    client = Path(client_directory).resolve() if client_directory else default_client_directory(state, alias)
-    body = {'actor': f'{tool}:{native}', 'context': {'cli_pid': os.getpid()},
+    sessions = call(state, '/local-sessions', {})
+    health = call(state, '/health', {}).get('endpoint_health') or {}
+    alias, release = choose_alias(sessions, health, tool, native, alias, takeover)
+    client = (Path(client_directory).resolve() if client_directory
+              else default_client_directory(state, tool, native))
+    context = {'cli_pid': os.getpid()}
+    body = {'actor': f'{tool}:{native}', 'context': context,
             'tool': tool, 'native_id': native, 'alias': alias, 'project': project}
     if tool == 'codex':
         body.update(cli=shutil.which('codex'),
                     codex_home=os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
         if not body['cli']:
             raise BridgeError('codex CLI not found on PATH')
+    if release:
+        # Only after every local check passed, so a refused bind never strands the old holder.
+        call(state, '/unbind', {'actor': f'{tool}:{native}', 'context': context, 'identity': release})
     bound = call(state, '/bind', body)
-    call(state, '/grant', {'actor': body['actor'], 'context': body['context'],
+    call(state, '/grant', {'actor': body['actor'], 'context': context,
                            'identity': alias, 'directory': str(client), 'reader_sid': None})
     network = Path(state) / 'network.json'
     label = json.loads(network.read_text(encoding='utf8')).get('label') if network.is_file() else None
-    return {'address': f'{label}/{alias}' if label else alias, 'tool': tool, 'session': native,
-            'project': project, 'generation': bound.get('generation'), 'client_directory': str(client),
-            'command_prefix': command_prefix(client, tool, native)}
+    result = {'address': f'{label}/{alias}' if label else alias, 'tool': tool, 'session': native,
+              'project': project, 'generation': bound.get('generation'), 'client_directory': str(client),
+              'command_prefix': command_prefix(client, tool, native)}
+    if release:
+        result['released_from_other_conversation'] = release
+    return result

@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 
+from . import rooms
 from .store import BridgeError, Store, uid
 
 
@@ -43,7 +44,11 @@ class HubStore(Store):
                 CREATE TABLE IF NOT EXISTS invitations (
                     code_hash TEXT PRIMARY KEY,node_id TEXT NOT NULL,expires REAL NOT NULL,
                     remote_ip TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0);
-            ''')
+            '''+rooms.SCHEMA)
+            if 'capabilities' not in {r['name'] for r in c.execute('PRAGMA table_info(nodes)')}:
+                # Features an Agent declared at its last register; old Agents declare none.
+                c.execute("ALTER TABLE nodes ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'")
+        self.rooms=rooms.Rooms(self)
 
     @contextlib.contextmanager
     def connect(self):
@@ -243,7 +248,7 @@ class HubStore(Store):
                 node=self._node(c,node_id)
                 c.execute('UPDATE nodes SET last_seen=? WHERE id=?',(time.time(),node_id))
                 actor=None
-                if op in ('send','ack','reply','status'):
+                if op in ('send','ack','reply','status')+rooms.ROOM_OPS:
                     actor=self._owned(c,node,args['actor'])
                     if args.get('generation')!=actor['generation']:
                         raise BridgeError('stale source binding generation')
@@ -255,7 +260,13 @@ class HubStore(Store):
                         return {'should_execute':False,'reason':'binding_revoked'}
                     return json.loads(cached['result'])
                 if op=='register':
+                    capabilities=args.get('capabilities',[])
+                    if not isinstance(capabilities,list) or not all(isinstance(x,str) and len(x)<=32 for x in capabilities[:16]):
+                        raise BridgeError('invalid capabilities')
+                    c.execute('UPDATE nodes SET capabilities=? WHERE id=?',(json.dumps(sorted(set(capabilities[:16]))),node_id))
                     result=self.register(c,node,args['sessions'])
+                elif op in rooms.ROOM_OPS:
+                    result=self.rooms.rpc(c,op,actor,args)
                 elif op=='pull':
                     result=self._dispatch(c,node)
                 elif op=='report':
