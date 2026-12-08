@@ -193,10 +193,14 @@ def run(state, hub_config=None):
             return remote.forward(path, b, principal)
         if path in ROOM_PATHS:
             raise BridgeError('rooms need the M1 network Agent (agent-start --hub-config)')
-        if path == '/local-sessions':
-            # Administrator view of this node's own bindings (bind-self picks names from it).
-            return [{k: x[k] for k in ('id', 'alias', 'tool', 'native_id', 'project', 'generation', 'enabled')}
-                    for x in store.sessions()]
+        if path == '/bind-self':
+            # Administrator only (a session capability never reaches here): name choice,
+            # release of a holder and the new binding happen in one store transaction.
+            from .selfbind import bind_here
+            return bind_here(store, b, lambda grant: handle('/grant', grant))
+        if path == '/stale':
+            from .selfbind import stale_bindings
+            return stale_bindings(store)
         if path == '/discover':
             return adapters.discover_claude()
         if path == '/refresh-claude':

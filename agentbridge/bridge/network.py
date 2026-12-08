@@ -225,7 +225,7 @@ class RemoteAgent:
         sent=[]
         with self.store.connect() as c:
             rows=[dict(r) for r in c.execute("""SELECT id,envelope,notified_at,notify_count FROM net_jobs
-                WHERE state='submitted' AND notified_at IS NOT NULL AND auto_ack IS NULL AND notify_count<?""",(len(self.RENOTIFY_AFTER),))]
+                WHERE state='submitted' AND notified_at IS NOT NULL AND COALESCE(json_extract(envelope,'$.kind'),'')!='post' AND notify_count<?""",(len(self.RENOTIFY_AFTER),))]
         for row in rows:
             m=json.loads(row['envelope'])
             if m.get('expires',0)<=now or now-row['notified_at']<self.RENOTIFY_AFTER[row['notify_count']]:
@@ -273,7 +273,7 @@ class RemoteAgent:
         now=now or time.time()
         with self.store.connect() as c:
             rows=c.execute("""SELECT id,notified_at,notify_count,last_receipt,renotify_state FROM net_jobs
-                WHERE state='submitted' AND notified_at IS NOT NULL AND auto_ack IS NULL AND notified_at<?""",(now-after,)).fetchall()
+                WHERE state='submitted' AND notified_at IS NOT NULL AND COALESCE(json_extract(envelope,'$.kind'),'')!='post' AND notified_at<?""",(now-after,)).fetchall()
         return [{'message_id':r['id'],'age_seconds':int(now-r['notified_at']),'renotified':r['notify_count'],'renotify_state':r['renotify_state'],
                  'last_receipt':json.loads(r['last_receipt']) if r['last_receipt'] else None} for r in rows]
 
@@ -346,9 +346,19 @@ class RemoteAgent:
             if self.config.get('local_aliases') and actor['alias'] not in self.config['local_aliases']:
                 raise BridgeError('binding not enrolled for network use')
             args={k:v for k,v in b.items() if k in ('body','message_id','ttl','outcome','context','to',
-                                                    'room','member','members','name','origin','last')}
+                                                    'room','member','members','name','origin','last','seq')}
             args['actor']=self.node_id+':'+actor['id']
             args['generation']=actor['generation']
+            if op=='status' and args.get('message_id'):
+                local_post=c.execute("""SELECT state,result,error FROM net_ops WHERE op='post'
+                    AND json_extract(args,'$.message_id')=? AND json_extract(args,'$.actor')=?
+                    ORDER BY seq DESC LIMIT 1""",(args['message_id'],args['actor'])).fetchone()
+                if local_post:
+                    # Posts are kept by the Hub per room, not as messages: report the outbox result.
+                    return {'id':args['message_id'],'kind':'post',
+                            'delivery':{'done':'accepted','failed':'rejected'}.get(local_post['state'],'local_pending'),
+                            'result':json.loads(local_post['result']) if local_post['result'] else None,
+                            'error':local_post['error']}
             if op=='send':
                 ttl=args.get('ttl',86400)
                 if not isinstance(ttl,(float,int)) or not math.isfinite(ttl) or not 0<ttl<=86400:
@@ -357,19 +367,19 @@ class RemoteAgent:
                     raise BridgeError('body exceeds 32 KiB UTF-8')
                 args['message_id']=args.get('message_id') or uid()
                 args['expires_at']=time.time()+ttl
-                args['to']=self.address(c,args['to'])
+                args['to']=self.address(c,args['to'],actor['project'])
             if op=='post':
                 if not isinstance(args.get('body'),str) or len(args['body'].encode('utf8'))>32768:
                     raise BridgeError('body exceeds 32 KiB UTF-8')
                 args['message_id']=args.get('message_id') or uid('p')
                 if args.get('to'):
-                    args['to']=self.address(c,args['to'])
+                    args['to']=self.address(c,args['to'],actor['project'])
             if op=='room_add':
-                args['member']=self.address(c,args.get('member'))
+                args['member']=self.address(c,args.get('member'),actor['project'])
             if op=='room_create':
                 if not isinstance(args.get('members'),list):
                     raise BridgeError('members must be a list')
-                args['members']=[self.address(c,m) for m in args['members']]
+                args['members']=[self.address(c,m,actor['project']) for m in args['members']]
             rid=None
             nonce=b.get('claim_nonce') if op=='ack' else None
             if nonce is not None and (not isinstance(nonce,str) or not 8<=len(nonce)<=64 or not nonce.isalnum()):
@@ -429,15 +439,15 @@ class RemoteAgent:
         return {'id':args.get('message_id'),'operation_id':rid,'delivery':'local_pending',
                 'note':'durable on this Agent; not yet confirmed by Hub'}
 
-    def address(self,c,name):
-        """A bare alias means this node's session first, else the single directory match."""
+    def address(self,c,name,project):
+        """A bare alias means this node's session first, else the single match in the project."""
         if not isinstance(name,str) or not name:
             raise BridgeError('address required')
         if '/' in name or ':' in name:
             return name
         if c.execute('SELECT 1 FROM sessions WHERE alias=? AND enabled=1',(name,)).fetchone():
             return self.label+'/'+name
-        matches=sorted(s['alias'] for s in self.directory if s['alias'].split('/',1)[-1]==name)
+        matches=sorted(s['alias'] for s in self.directory if s['alias'].split('/',1)[-1]==name and s['project']==project)
         if len(matches)>1:
             raise BridgeError('address_ambiguous: '+name+' matches '+', '.join(matches)+'; use node/alias')
         return matches[0] if matches else name
@@ -445,7 +455,7 @@ class RemoteAgent:
     def _snapshot(self):
         aliases=self.config.get('local_aliases')
         projects=set(self.config['projects'])
-        return [{k:s[k] for k in ('tool','native_id','alias','project','generation','enabled')}
+        return [{k:s[k] for k in ('tool','native_id','alias','project','generation','enabled','room_mode')}
                 for s in self.store.sessions() if s['project'] in projects and (not aliases or s['alias'] in aliases)]
 
     def _exchange(self,ws,op,args,rid=None):
@@ -640,6 +650,7 @@ class RemoteAgent:
                 current_session=c.execute('SELECT * FROM sessions WHERE id=?',(local_id,)).fetchone()
                 if (not current_session or not current_session['enabled'] or
                     current_session['generation']!=m['receiver_gen'] or current_session['project']!=m['project']
+                    or (m.get('kind')=='post' and current_session['room_mode']=='off')
                     or m['expires']<=time.time()):
                     self._phase(c,m['id'],'blocked',{'reason':'binding changed or expired before submission'})
                     self.wake.set()

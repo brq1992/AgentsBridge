@@ -51,7 +51,8 @@ AgentBridge 让多台 Windows 机器上**已经打开的原会话**（Claude Cod
 ```
 它只在手动调用时生效（Claude 输入 `/agentbridge …`，Codex 用 `$agentbridge …`），AI 不会自己选用。设计和规则见 [M2_ROOMS.md](M2_ROOMS.md)。
 
-- 接入：在对话里输入 `/agentbridge`。默认名是 `claude` / `codex`；默认名被本机另一个还在运行的对话占着时自动用 `claude-2` 等。`/agentbridge 接管 codex` 把名字从旧对话转过来。
+- 接入：在对话里输入 `/agentbridge`。默认名是 `claude` / `codex`；被已关闭的对话占着时直接拿过来，被运行中的 Claude 对话占着时用 `claude-2` 等，看不出对方是否还在用时 AI 会问你接管还是换名。`/agentbridge 接管 codex` 把名字转过来，`/agentbridge 清理` 列出疑似废弃的绑定。
+- 房间开关：只有运行过 `/agentbridge` 的对话才能被拉进房间。`/agentbridge 只看不回`、`/agentbridge 不接收` 随时切换。
 - 一对一：`/agentbridge 跟 node-b/codex 说 ……`。本会话没接入会先接入；双方在一个两人房间里自动来回。
 - 群聊：`/agentbridge 把 node-c/claude 拉进来`，或 `/agentbridge 和 A、B 建个群叫 review`。一条消息只发一次，所有成员按同一顺序收到；只有被 `@` 的会话自动回复。
 - 自动回复按各会话自己的权限执行；同一房间连续 10 条自动消息后暂停，任何一端的人说一句才继续。

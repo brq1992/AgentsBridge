@@ -7,7 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from bridge import selfbind  # noqa: E402
-from bridge.store import BridgeError  # noqa: E402
+from bridge.store import BridgeError, Store  # noqa: E402
+from unittest.mock import patch  # noqa: E402
 import install_skill  # noqa: E402
 
 CLAUDE = '11111111-1111-4111-8111-111111111111'
@@ -36,110 +37,207 @@ class Identify(unittest.TestCase):
         self.assertGreater(len(chain), 1)
 
 
-def held(alias, native, tool='claude'):
-    return {'id': f'{tool}:{native}', 'alias': alias, 'tool': tool, 'native_id': native,
-            'project': 'p', 'generation': 'g', 'enabled': True}
-
-
 OTHER = '33333333-3333-4333-8333-333333333333'
-NOT_RUNNING = {'state': 'unavailable', 'reason': 'claude_session_not_running'}
+THIRD = '44444444-4444-4444-8444-444444444444'
 
 
 class ChooseAlias(unittest.TestCase):
-    def choose(self, sessions, health=None, alias=None, takeover=False, tool='claude', native=CLAUDE):
-        return selfbind.choose_alias(sessions, health or {}, tool, native, alias, takeover)
+    """Name choice alone; status_of says whether a holder is running, stopped or unknown."""
+
+    def choose(self, sessions, states=None, alias=None, takeover=False, tool='claude', native=CLAUDE):
+        states = states or {}
+        return selfbind.choose_alias(sessions, lambda s: (states.get(s['native_id'], 'running'), 1000.0),
+                                     tool, native, alias, takeover)
+
+    def held(self, alias, native, tool='claude'):
+        return {'id': f'{tool}:{native}', 'alias': alias, 'tool': tool, 'native_id': native, 'enabled': True}
 
     def test_default_name_when_free(self):
-        self.assertEqual(self.choose([]), ('claude', None))
-        self.assertEqual(self.choose([], tool='codex', native=CODEX), ('codex', None))
+        self.assertEqual(self.choose([]), ('bind', 'claude', None))
+        self.assertEqual(self.choose([], tool='codex', native=CODEX), ('bind', 'codex', None))
 
     def test_existing_binding_is_kept(self):
-        self.assertEqual(self.choose([held('claude-2', CLAUDE)]), ('claude-2', None))
+        self.assertEqual(self.choose([self.held('claude-2', CLAUDE)])[:2], ('bind', 'claude-2'))
 
-    def test_running_holder_is_never_displaced(self):
-        self.assertEqual(self.choose([held('claude', OTHER)]), ('claude-2', None))
-        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', '4' * 8)]), ('claude-3', None))
-
-    def test_unknown_health_counts_as_running(self):
-        health = {'claude:' + OTHER: {'state': 'unavailable', 'reason': 'claude_version_unqualified'}}
-        self.assertEqual(self.choose([held('claude', OTHER)], health), ('claude-2', None))
+    def test_running_holder_gets_a_numbered_neighbour(self):
+        self.assertEqual(self.choose([self.held('claude', OTHER)]), ('bind', 'claude-2', None))
+        self.assertEqual(self.choose([self.held('claude', OTHER), self.held('claude-2', THIRD)])[:2], ('bind', 'claude-3'))
 
     def test_stopped_holder_frees_the_name(self):
-        self.assertEqual(self.choose([held('claude', OTHER)], {'claude:' + OTHER: NOT_RUNNING}), ('claude', 'claude'))
+        holder = self.held('claude', OTHER)
+        self.assertEqual(self.choose([holder], {OTHER: 'stopped'}), ('bind', 'claude', holder))
+
+    def test_unknown_holder_asks_the_person(self):
+        kind, details = self.choose([self.held('codex', OTHER, 'codex')], {OTHER: 'unknown'}, tool='codex', native=CODEX)
+        self.assertEqual(kind, 'ask')
+        self.assertEqual((details['name'], details['suggested_alias'], details['holder_last_activity']),
+                         ('codex', 'codex-2', 1000.0))
 
     def test_explicit_name_in_use_is_refused_unless_takeover(self):
+        holder = self.held('review', OTHER)
         with self.assertRaises(BridgeError):
-            self.choose([held('review', OTHER)], alias='review')
-        self.assertEqual(self.choose([held('review', OTHER)], alias='review', takeover=True), ('review', 'review'))
+            self.choose([holder], alias='review')
+        self.assertEqual(self.choose([holder], alias='review', takeover=True), ('bind', 'review', holder))
 
-    def test_takeover_of_default_name(self):
-        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', CLAUDE)], takeover=True),
-                         ('claude', 'claude'))
-        self.assertEqual(self.choose([held('claude', OTHER), held('claude-2', CLAUDE)], alias='claude', takeover=True),
-                         ('claude', 'claude'))
+    def test_takeover_moves_the_default_name_here(self):
+        holder = self.held('claude', OTHER)
+        self.assertEqual(self.choose([holder, self.held('claude-2', CLAUDE)], takeover=True), ('bind', 'claude', holder))
+
+
+class BindHere(unittest.TestCase):
+    """The Agent side with a real Store: the unique-alias rule is exercised, not mocked."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.store = Store(self.tmp / 'ledger.sqlite')
+        self.grants = []
+        self.states = {}
+        self.live = {CLAUDE, OTHER, THIRD}
+        patches = [patch.object(selfbind, 'holder_status',
+                                lambda s: (self.states.get(s['native_id'], 'running'), None)),
+                   patch.object(selfbind.adapters, 'claude_metadata', self.metadata)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def metadata(self, native):
+        if native not in self.live:
+            raise BridgeError('bound Claude conversation is not running')
+        return {'pid': 1, 'native': native}
+
+    def bind(self, native=CLAUDE, **extra):
+        body = {'tool': 'claude', 'native_id': native, 'directory': str(self.tmp / native[:4] / 'agentbridge-client')} | extra
+        return selfbind.bind_here(self.store, body, self.grants.append)
+
+    def names(self):
+        return {s['native_id']: (s['alias'], bool(s['enabled'])) for s in self.store.sessions()}
+
+    def test_first_use_takes_the_default_name_and_opts_in(self):
+        r = self.bind()
+        self.assertEqual((r['alias'], r['room_mode']), ('claude', 'auto'))
+        self.assertEqual(self.grants[0]['identity'], 'claude:' + CLAUDE)
+
+    def test_stopped_holder_is_released_and_its_name_reused(self):
+        self.bind(OTHER)
+        self.states[OTHER] = 'stopped'
+        r = self.bind(CLAUDE)
+        self.assertEqual((r['alias'], r['released_from_other_conversation']), ('claude', 'claude'))
+        self.assertEqual(self.names()[CLAUDE], ('claude', True))
+        self.assertEqual(self.names()[OTHER][1], False)
+        self.assertTrue(self.names()[OTHER][0].startswith('claude.old.'))
+
+    def test_a_name_left_by_an_unbound_conversation_is_reusable(self):
+        self.bind(OTHER)
+        self.store.unbind('claude')
+        self.assertEqual(self.bind(CLAUDE)['alias'], 'claude')
+
+    def test_takeover_of_a_running_holder(self):
+        self.bind(OTHER)
+        self.assertEqual(self.bind(CLAUDE)['alias'], 'claude-2')
+        r = self.bind(CLAUDE, alias='claude', takeover=True)
+        self.assertEqual(r['alias'], 'claude')
+        self.assertEqual(self.names()[OTHER][1], False)
+
+    def test_failed_check_changes_nothing(self):
+        self.bind(OTHER)
+        self.states[OTHER] = 'stopped'
+        self.live.discard(CLAUDE)
+        before = self.names()
+        with self.assertRaises(BridgeError):
+            self.bind(CLAUDE)
+        self.assertEqual(self.names(), before)
+        self.assertEqual(len(self.grants), 1)
+
+    def test_holder_that_changed_meanwhile_is_not_released(self):
+        self.bind(OTHER)
+        self.states[OTHER] = 'stopped'
+        real_bind = self.store.bind
+
+        def racing_bind(*args, **kwargs):
+            real_bind('claude', OTHER, 'claude', 'agentbridge-m0', {'pid': 2})      # new generation meanwhile
+            return real_bind(*args, **kwargs)
+        with patch.object(self.store, 'bind', racing_bind), self.assertRaises(BridgeError) as caught:
+            self.bind(CLAUDE)
+        self.assertIn('name_changed', str(caught.exception))
+        self.assertEqual(self.names()[OTHER], ('claude', True))
+
+    def test_unknown_holder_returns_a_choice_and_changes_nothing(self):
+        self.bind(OTHER)
+        self.states[OTHER] = 'unknown'
+        before = self.names()
+        r = self.bind(CLAUDE)
+        self.assertTrue(r['needs_choice'])
+        self.assertEqual(r['suggested_alias'], 'claude-2')
+        self.assertEqual(self.names(), before)
+
+    def test_mode_is_kept_and_can_be_changed(self):
+        self.bind(room_mode='read')
+        self.assertEqual(self.bind()['room_mode'], 'read')
+        self.assertEqual(self.bind(room_mode='off')['room_mode'], 'off')
+        self.assertEqual(self.bind()['room_mode'], 'auto')        # running /agentbridge again opts back in
+
+    def test_plain_bind_stays_out_of_rooms(self):
+        self.store.bind('claude', OTHER, 'legacy', 'agentbridge-m0', {'pid': 1})
+        self.assertEqual(next(s for s in self.store.sessions() if s['native_id'] == OTHER)['room_mode'], 'off')
+
+    def test_codex_same_cli_keeps_generation(self):
+        cli = self.tmp / 'codex.exe'
+        cli.write_text('')
+        body = {'tool': 'codex', 'cli': str(cli), 'codex_home': 'H', 'directory': str(self.tmp / 'c' / 'agentbridge-client')}
+        first = selfbind.bind_here(self.store, body | {'native_id': CODEX}, self.grants.append)
+        spelled = str(cli).upper() if Path(str(cli).upper()).is_file() else str(cli)
+        again = selfbind.bind_here(self.store, body | {'native_id': CODEX, 'cli': spelled}, self.grants.append)
+        self.assertEqual(first['generation'], again['generation'])
+
+    def test_stale_bindings(self):
+        self.bind(OTHER)
+        self.states[OTHER] = 'stopped'
+        self.assertEqual([s['alias'] for s in selfbind.stale_bindings(self.store)], ['claude'])
 
 
 class BindSelf(unittest.TestCase):
+    """The CLI side: identity detection and how the Agent's answer is presented."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.state = self.tmp / 'state'
         self.state.mkdir()
         (self.state / 'network.json').write_text(json.dumps({'label': 'node-a'}), encoding='utf8')
         self.calls = []
-        self.sessions, self.health = [], {}
+        self.answer = {'alias': 'claude', 'generation': 'g1', 'room_mode': 'auto'}
 
     def call(self, state, route, body):
         self.calls.append((route, body))
-        if route == '/local-sessions':
-            return self.sessions
-        if route == '/health':
-            return {'endpoint_health': self.health}
-        return {'generation': 'g1'} if route == '/bind' else {'scope': 'session-only'}
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
 
-    def routes(self):
-        return [c[0] for c in self.calls if c[0] not in ('/local-sessions', '/health')]
-
-    def test_binds_then_grants_own_session(self):
-        r = selfbind.bind_self(self.state, 'claude3', call=self.call, identity=('claude', CLAUDE))
-        self.assertEqual(self.routes(), ['/bind', '/grant'])
-        bind = dict(self.calls)['/bind']
-        self.assertEqual((bind['tool'], bind['native_id'], bind['alias'], bind['actor']),
-                         ('claude', CLAUDE, 'claude3', 'claude:' + CLAUDE))
-        self.assertEqual(bind['project'], selfbind.default_project())
+    def test_sends_one_request_and_builds_the_address(self):
+        r = selfbind.bind_self(self.state, call=self.call, identity=('claude', CLAUDE))
+        self.assertEqual([c[0] for c in self.calls], ['/bind-self'])
+        body = self.calls[0][1]
+        self.assertEqual((body['tool'], body['native_id'], body['alias'], body['takeover']), ('claude', CLAUDE, None, False))
         client = Path(r['client_directory'])
         self.assertEqual(client.name, 'agentbridge-client')
         self.assertNotIn(self.state.resolve(), client.parents)
-        self.assertEqual(dict(self.calls)['/grant']['directory'], str(client))
-        self.assertEqual(r['address'], 'node-a/claude3')
+        self.assertEqual(r['address'], 'node-a/claude')
         self.assertIn('--session ' + CLAUDE, r['command_prefix'])
 
-    def test_default_name_and_release_of_stopped_holder(self):
-        self.sessions = [held('claude', OTHER)]
-        self.health = {'claude:' + OTHER: NOT_RUNNING}
-        r = selfbind.bind_self(self.state, call=self.call, identity=('claude', CLAUDE))
-        self.assertEqual(self.routes(), ['/unbind', '/bind', '/grant'])
-        self.assertEqual(dict(self.calls)['/unbind']['identity'], 'claude')
-        self.assertEqual((r['address'], r['released_from_other_conversation']), ('node-a/claude', 'claude'))
+    def test_choice_is_passed_through(self):
+        self.answer = {'needs_choice': True, 'name': 'codex', 'suggested_alias': 'codex-2'}
+        self.assertTrue(selfbind.bind_self(self.state, call=self.call, identity=('claude', CLAUDE))['needs_choice'])
 
-    def test_explicit_project(self):
-        selfbind.bind_self(self.state, 'c', project='p2', call=self.call, identity=('claude', CLAUDE))
-        self.assertEqual(dict(self.calls)['/bind']['project'], 'p2')
+    def test_old_agent_gets_a_clear_message(self):
+        self.answer = BridgeError('unknown endpoint')
+        with self.assertRaises(BridgeError) as caught:
+            selfbind.bind_self(self.state, call=self.call, identity=('claude', CLAUDE))
+        self.assertIn('restart', str(caught.exception))
 
     def test_bad_alias_rejected_before_any_call(self):
         for alias in ('', 'a/b', '-x', 'x' * 33, 'a b'):
             with self.assertRaises(BridgeError):
                 selfbind.bind_self(self.state, alias, call=self.call, identity=('claude', CLAUDE))
         self.assertEqual(self.calls, [])
-
-    def test_failed_bind_grants_nothing(self):
-        def refuse(state, route, body):
-            if route in ('/local-sessions', '/health'):
-                return self.call(state, route, body)
-            self.calls.append((route, body))
-            raise BridgeError('alias already bound; unbind/rename explicitly')
-        with self.assertRaises(BridgeError):
-            selfbind.bind_self(self.state, 'taken', call=refuse, identity=('claude', CLAUDE))
-        self.assertEqual(self.routes(), ['/bind'])
 
 
 class Skill(unittest.TestCase):

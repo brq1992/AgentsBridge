@@ -16,6 +16,16 @@ def uid(prefix='m'):
     return prefix + '_' + uuid.uuid4().hex
 
 
+ROOM_MODES = ('off', 'read', 'auto')
+PENDING_LIMIT = 50          # unconfirmed direct (M1) messages per receiver
+POST_PENDING_LIMIT = 200    # unconfirmed room copies per receiver, counted separately
+
+
+def retired_alias(alias, session_id):
+    """Name a disabled binding keeps so its old alias can be reused (valid Hub alias syntax)."""
+    return f"{alias[:100]}.old.{hashlib.sha256(session_id.encode()).hexdigest()[:8]}"
+
+
 class Store:
     def __init__(self, path):
         self.path = str(path)
@@ -43,6 +53,10 @@ class Store:
                 token_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                 generation TEXT NOT NULL, directory TEXT UNIQUE NOT NULL);
             ''')
+            if 'room_mode' not in {r['name'] for r in c.execute('PRAGMA table_info(sessions)')}:
+                # M2: whether a binding takes part in rooms. Existing bindings stay out ('off')
+                # until their own conversation opts in, so upgrading never exposes them.
+                c.execute("ALTER TABLE sessions ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'off'")
 
     @contextlib.contextmanager
     def connect(self):
@@ -70,21 +84,37 @@ class Store:
             raise BridgeError('binding unavailable: ' + identity)
         return dict(row)
 
-    def bind(self, tool, native_id, alias, project, metadata):
+    def bind(self, tool, native_id, alias, project, metadata, room_mode=None, release=None):
+        """Bind a conversation. release=(session_id, generation) disables that other binding in
+        the same transaction (bind-self takeover); it must still be exactly that binding."""
         native_id = str(uuid.UUID(native_id))
         sid = tool + ':' + native_id
+        if room_mode is not None and room_mode not in ROOM_MODES:
+            raise BridgeError('room mode must be one of ' + ', '.join(ROOM_MODES))
         with self.connect() as c:
+            if release:
+                held = c.execute('SELECT * FROM sessions WHERE id=?', (release[0],)).fetchone()
+                if not held or not held['enabled'] or held['generation'] != release[1] or held['id'] == sid:
+                    raise BridgeError('name_changed: the binding holding this name changed; run bind-self again')
+                c.execute('UPDATE sessions SET enabled=0 WHERE id=?', (held['id'],))
+                c.execute('DELETE FROM clients WHERE session_id=?', (held['id'],))
+            # A disabled binding keeps its row (history, generation) but not its name.
+            for row in c.execute('SELECT id FROM sessions WHERE alias=? AND enabled=0 AND id!=?', (alias, sid)).fetchall():
+                c.execute('UPDATE sessions SET alias=? WHERE id=?', (retired_alias(alias, row['id']), row['id']))
             old = c.execute('SELECT * FROM sessions WHERE id=?', (sid,)).fetchone()
             encoded = json.dumps(metadata, sort_keys=True)
             if old and old['enabled'] and old['metadata'] == encoded and old['project'] == project:
                 generation = old['generation']
             else:
                 generation = uid('g')
+            mode = room_mode if room_mode is not None else (old['room_mode'] if old else 'off')
             try:
-                c.execute('''INSERT INTO sessions VALUES(?,?,?,?,?,?,1,?)
+                c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata,room_mode)
+                    VALUES(?,?,?,?,?,?,1,?,?)
                     ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, project=excluded.project,
-                    generation=excluded.generation, enabled=1, metadata=excluded.metadata''',
-                    (sid, alias, tool, native_id, project, generation, encoded))
+                    generation=excluded.generation, enabled=1, metadata=excluded.metadata,
+                    room_mode=excluded.room_mode''',
+                    (sid, alias, tool, native_id, project, generation, encoded, mode))
             except sqlite3.IntegrityError as e:
                 raise BridgeError('alias already bound; unbind/rename explicitly') from e
             return self._session(c, sid)
@@ -148,7 +178,8 @@ class Store:
         return next((r['directory'] for r in self.clients() if r['session_id'] == identity), str(fallback))
 
     def _valid(self, c, msg):
-        for column in ('sender', 'receiver'):
+        # A room post is already fixed in the room's order; only its receiver must still match.
+        for column in ('receiver',) if msg['kind'] == 'post' else ('sender', 'receiver'):
             try:
                 s = self._session(c, msg[column])
             except BridgeError:
@@ -179,9 +210,13 @@ class Store:
             if old['fingerprint'] != fingerprint:
                 raise BridgeError('idempotency ID reused with different payload')
             return dict(old)
-        pending = c.execute("SELECT count(*) FROM messages WHERE receiver=? AND delivery IN ('accepted','dispatched','submitting','submitted','delivery_uncertain')", (receiver['id'],)).fetchone()[0]
-        if pending >= 50:
-            raise BridgeError('receiver has 50 unconfirmed messages')
+        # Room copies and direct messages have separate limits, so a busy room never blocks M1.
+        post = kind == 'post'
+        pending = c.execute("SELECT count(*) FROM messages WHERE receiver=? AND (kind='post')=? AND delivery IN "
+                            "('accepted','dispatched','submitting','submitted','delivery_uncertain')",
+                            (receiver['id'], post)).fetchone()[0]
+        if pending >= (POST_PENDING_LIMIT if post else PENDING_LIMIT):
+            raise BridgeError(f'receiver has {pending} unconfirmed ' + ('room posts' if post else 'messages'))
         now = time.time()
         c.execute('''INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,NULL)''',
                   (mid, parent['conversation_id'] if parent else uid('c'), parent['id'] if parent else None,
@@ -206,6 +241,9 @@ class Store:
             if m['receiver'] != s['id']:
                 raise BridgeError('ack actor is not the bound receiver')
             if not self._valid(c, m):
+                if m['kind'] == 'post' and m['received_at'] is None:
+                    # The receiving binding changed: this copy can never be received; free its slot.
+                    c.execute("UPDATE messages SET delivery='blocked',error='binding revoked' WHERE id=?", (mid,))
                 return {'should_execute': False, 'reason': 'binding_revoked'}
             if m['received_at'] is not None:
                 return {'should_execute': False, 'reason': 'already_received', 'kind': m['kind']}

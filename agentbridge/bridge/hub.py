@@ -16,7 +16,7 @@ import time
 import uuid
 
 from . import rooms
-from .store import BridgeError, Store, uid
+from .store import ROOM_MODES, BridgeError, Store, uid
 
 
 class HubStore(Store):
@@ -146,6 +146,9 @@ class HubStore(Store):
         if not isinstance(entries, list) or len(entries) > 128:
             raise BridgeError('invalid session snapshot')
         seen = set()
+        # Aliases may move between this node's sessions (takeover, rename) between two
+        # snapshots; clear them first so the unique alias column never sees a transient clash.
+        c.execute("UPDATE sessions SET alias=id WHERE json_extract(metadata,'$.node_id')=?", (node['id'],))
         for entry in entries:
             native = str(uuid.UUID(entry['native_id']))
             tool = entry['tool']
@@ -161,11 +164,15 @@ class HubStore(Store):
             if sid in seen:
                 raise BridgeError('duplicate session in snapshot')
             seen.add(sid)
-            c.execute('''INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?)
+            mode = entry.get('room_mode', 'off')
+            if mode not in ROOM_MODES:
+                raise BridgeError('invalid room mode')
+            c.execute('''INSERT INTO sessions(id,alias,tool,native_id,project,generation,enabled,metadata,room_mode)
+                VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET alias=excluded.alias,project=excluded.project,
-                generation=excluded.generation,enabled=excluded.enabled''',
+                generation=excluded.generation,enabled=excluded.enabled,room_mode=excluded.room_mode''',
                 (sid,node['label']+'/'+alias,tool,native,entry['project'],generation,
-                 int(bool(entry['enabled'])),json.dumps({'node_id':node['id']})))
+                 int(bool(entry['enabled'])),json.dumps({'node_id':node['id']}),mode))
         for s in c.execute('SELECT id,metadata FROM sessions').fetchall():
             if json.loads(s['metadata'])['node_id']==node['id'] and s['id'] not in seen:
                 c.execute('UPDATE sessions SET enabled=0 WHERE id=?', (s['id'],))
@@ -180,7 +187,8 @@ class HubStore(Store):
     def _dispatch(self, c, node):
         c.execute("UPDATE messages SET delivery='expired' WHERE received_at IS NULL AND expires<=? AND delivery IN ('accepted','dispatched','submitted','delivery_uncertain')", (time.time(),))
         messages=[]
-        for row in c.execute("SELECT * FROM messages WHERE delivery IN ('accepted','dispatched') AND receiver LIKE ? ORDER BY created LIMIT 4", (node['id']+':%',)).fetchall():
+        # rowid breaks ties within one clock tick, so room posts keep their sequence order.
+        for row in c.execute("SELECT * FROM messages WHERE delivery IN ('accepted','dispatched') AND receiver LIKE ? ORDER BY created,rowid LIMIT 4", (node['id']+':%',)).fetchall():
             m=dict(row)
             if not self._valid(c,m):
                 c.execute("UPDATE messages SET delivery='blocked',error='binding revoked' WHERE id=?",(m['id'],))
@@ -354,6 +362,9 @@ def create_tls(state, hosts):
     return cert.fingerprint(hashes.SHA256()).hex()
 
 
+MAX_RESPONSE = 900 * 1024   # below the 1 MiB websocket frame limit on both sides
+
+
 def serve_hub(store, host, port, cert, key, ready=None):
     from websockets.sync.server import serve
     context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -377,7 +388,12 @@ def serve_hub(store, host, port, cert, key, ready=None):
                     response={'id':rid,'ok':True,'result':result}
                 except (BridgeError,ValueError,KeyError,TypeError,sqlite3.IntegrityError) as e:
                     response={'id':rid,'ok':False,'error':str(e)}
-                ws.send(json.dumps(response,ensure_ascii=False))
+                data=json.dumps(response,ensure_ascii=False)
+                if len(data.encode('utf8'))>MAX_RESPONSE:
+                    # The Agent closes the socket on frames over 1 MiB and would resend the same
+                    # RPC forever; answer with an error it can record instead.
+                    data=json.dumps({'id':rid,'ok':False,'error':'response_too_large: narrow the request'})
+                ws.send(data)
         except Exception:
             # No credentials or message bodies in server logs.
             ws.close(code=1008,reason='authentication, protocol, or connection ended')

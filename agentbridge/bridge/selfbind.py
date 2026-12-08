@@ -1,13 +1,13 @@
 """bind-self: bind the calling conversation without the user looking up UUID, tool or project.
 
-Run from inside the conversation's own shell by its AI, at the user's request. It needs the
-Agent's private state (administrator capability), exactly like bind/grant-client; a
-session-scoped client cannot run it. Identity is never guessed:
+Run from inside the conversation's own shell by its AI, at the user's request, with the
+Agent's administrator state (like bind/grant-client). Identity is never guessed:
   - Codex: CODEX_THREAD_ID of the calling process.
   - Claude: the live registry entry (~/.claude/sessions/<pid>.json) whose pid is an ancestor of
     this process; discover_claude() has already checked the recorded process start time.
-The only binding it can create is the caller's own. An alias held by another conversation is
-refused by the store, never taken over.
+Only the caller's own binding is created. The Agent (bind_here) picks the name, releases a
+stopped holder or, with --takeover, a named one, and binds in one transaction; when it cannot
+tell whether another conversation still uses the name it returns needs_choice instead.
 """
 import json
 import os
@@ -16,9 +16,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import uuid
 
 from . import adapters
-from .store import BridgeError
+from .store import ROOM_MODES, BridgeError
 
 DEFAULT_PROJECT = 'agentbridge-m0'
 ALIAS = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
@@ -111,41 +113,112 @@ def default_client_directory(state, tool, native):
     return Path(state).resolve().parent / 'clients' / f'{tool}-{native[:8]}' / 'agentbridge-client'
 
 
-def running(session, health):
-    """Only a definite 'not running' frees a name; unknown or unhealthy counts as in use."""
-    entry = health.get(session['id']) or {}
-    return not (entry.get('state') == 'unavailable' and entry.get('reason') == 'claude_session_not_running')
+STALE_CODEX_SECONDS = 86400
 
 
-def choose_alias(sessions, health, tool, native, alias=None, takeover=False):
-    """(alias, alias_to_release). No alias: keep this conversation's binding, else the tool's
-    default name, else the next free numbered name. A name held by another conversation is
-    released only with takeover or when that conversation is definitely not running."""
+def holder_status(session):
+    """('running' | 'stopped' | 'unknown', last activity or None) of a local binding."""
+    meta = json.loads(session['metadata'])
+    if session['tool'] == 'claude':
+        return adapters.claude_liveness(session['native_id'], meta), None
+    # A Codex thread has no process to check; only its last activity is known.
+    return 'unknown', adapters.codex_last_activity(meta.get('codex_home') or '', session['native_id'])
+
+
+def choose_alias(sessions, status_of, tool, native, alias=None, takeover=False):
+    """('bind', alias, release_or_None) or ('ask', details). Never displaces a running
+    conversation without takeover; asks when it cannot tell whether the holder is in use."""
     live = [s for s in sessions if s['enabled']]
-    mine = [s for s in live if s['tool'] == tool and s['native_id'] == native]
+    mine = next((s for s in live if s['tool'] == tool and s['native_id'] == native), None)
     if alias is None and mine and not takeover:
-        return mine[0]['alias'], None
+        return 'bind', mine['alias'], None
     base = alias or tool
 
     def holder(name):
         return next((s for s in live if s['alias'] == name), None)
 
+    def next_free():
+        for n in range(2, 100):
+            name = f'{base}-{n}'
+            h = holder(name)
+            if h is None or h is mine:
+                return name, None
+            if status_of(h)[0] == 'stopped':
+                return name, h
+        raise BridgeError('no free name; pass --alias')
+
     h = holder(base)
-    if h is None or (h['tool'] == tool and h['native_id'] == native):
-        return base, None
-    if takeover or not running(h, health):
-        return base, h['alias']
+    if h is None or h is mine:
+        return 'bind', base, None
+    state, last = status_of(h)
+    if takeover or state == 'stopped':
+        return 'bind', base, h
+    if state == 'unknown':
+        suggestion, _ = next_free()
+        return 'ask', {'name': base, 'held_by_tool': h['tool'], 'holder_last_activity': last,
+                       'suggested_alias': suggestion,
+                       'choices': [f'bind-self --alias {base} --takeover', f'bind-self --alias {suggestion}']}
     if alias is not None:
         raise BridgeError(f'alias_in_use: {base} belongs to another running conversation; '
                           'choose another name or pass --takeover')
-    for n in range(2, 100):
-        name = f'{base}-{n}'
-        h = holder(name)
-        if h is None:
-            return name, None
-        if not running(h, health):
-            return name, h['alias']
-    raise BridgeError('no free name; pass --alias')
+    name, release = next_free()
+    return 'bind', name, release
+
+
+def bind_here(store, b, grant):
+    """Agent side of bind-self: choose the name, release a holder and bind in one store
+    transaction, then grant the session client. Nothing changes when a check fails."""
+    tool, native = b.get('tool'), b.get('native_id')
+    if tool not in ('claude', 'codex'):
+        raise BridgeError('unsupported tool')
+    native = str(uuid.UUID(native))
+    alias = b.get('alias')
+    if alias is not None and not ALIAS.match(alias):
+        raise BridgeError('alias must be 1-32 letters, digits, _ or -, starting with a letter or digit')
+    mode = b.get('room_mode')
+    if mode is not None and mode not in ROOM_MODES:
+        raise BridgeError('room mode must be one of ' + ', '.join(ROOM_MODES))
+    sessions = store.sessions()
+    decision = choose_alias(sessions, holder_status, tool, native, alias, bool(b.get('takeover')))
+    if decision[0] == 'ask':
+        return {'needs_choice': True} | decision[1]
+    _, alias, release = decision
+    mine = next((s for s in sessions if s['enabled'] and s['tool'] == tool and s['native_id'] == native), None)
+    if tool == 'claude':
+        metadata = adapters.claude_metadata(native)          # the caller must be live; checked before any change
+    else:
+        cli = b.get('cli')
+        if not cli or not Path(cli).is_file():
+            raise BridgeError('codex CLI not found')
+        metadata = {'cli': str(Path(cli).resolve()), 'codex_home': b.get('codex_home')}
+        old = json.loads(mine['metadata']) if mine else {}
+        if (old.get('cli') and Path(old['cli']).resolve() == Path(cli).resolve()
+                and old.get('codex_home') == metadata['codex_home']):
+            metadata = old                                     # same CLI: keep the generation and rooms
+    if mode is None:
+        # Running /agentbridge in a conversation is its opt-in; keep a mode it chose before.
+        mode = mine['room_mode'] if mine and mine.get('room_mode') in ('read', 'auto') else 'auto'
+    session = store.bind(tool, native, alias, b.get('project') or DEFAULT_PROJECT, metadata, room_mode=mode,
+                         release=(release['id'], release['generation']) if release else None)
+    grant({'identity': session['id'], 'directory': b['directory'], 'reader_sid': None})
+    result = {'alias': alias, 'generation': session['generation'], 'room_mode': session['room_mode']}
+    if release:
+        result['released_from_other_conversation'] = release['alias']
+    return result
+
+
+def stale_bindings(store, now=None):
+    """Bindings that look abandoned: Claude not running (or replaced), Codex idle for a day."""
+    now = now or time.time()
+    found = []
+    for s in store.sessions():
+        if not s['enabled']:
+            continue
+        state, last = holder_status(s)
+        if state == 'stopped' or (s['tool'] == 'codex' and last is not None and now - last > STALE_CODEX_SECONDS):
+            found.append({'alias': s['alias'], 'tool': s['tool'], 'status': state,
+                          'idle_hours': round((now - last) / 3600, 1) if last else None})
+    return found
 
 
 def command_prefix(client, tool, native):
@@ -154,37 +227,36 @@ def command_prefix(client, tool, native):
     return f'"{python}" "{launcher}" --state "{Path(client).as_posix()}" --tool {tool} --session {native}'
 
 
-def bind_self(state, alias=None, project=None, client_directory=None, takeover=False, call=None, identity=None):
+def bind_self(state, alias=None, project=None, client_directory=None, takeover=False, room_mode=None,
+              call=None, identity=None):
     if alias is not None and not ALIAS.match(alias):
         raise BridgeError('alias must be 1-32 letters, digits, _ or -, starting with a letter or digit')
     if call is None:
         from .cli import call
     tool, native = identity or identify()
-    project = project or default_project()
-    sessions = call(state, '/local-sessions', {})
-    health = call(state, '/health', {}).get('endpoint_health') or {}
-    alias, release = choose_alias(sessions, health, tool, native, alias, takeover)
     client = (Path(client_directory).resolve() if client_directory
               else default_client_directory(state, tool, native))
-    context = {'cli_pid': os.getpid()}
-    body = {'actor': f'{tool}:{native}', 'context': context,
-            'tool': tool, 'native_id': native, 'alias': alias, 'project': project}
+    body = {'actor': f'{tool}:{native}', 'context': {'cli_pid': os.getpid()}, 'tool': tool, 'native_id': native,
+            'alias': alias, 'takeover': takeover, 'project': project or default_project(),
+            'room_mode': room_mode, 'directory': str(client)}
     if tool == 'codex':
         body.update(cli=shutil.which('codex'),
                     codex_home=os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
         if not body['cli']:
             raise BridgeError('codex CLI not found on PATH')
-    if release:
-        # Only after every local check passed, so a refused bind never strands the old holder.
-        call(state, '/unbind', {'actor': f'{tool}:{native}', 'context': context, 'identity': release})
-    bound = call(state, '/bind', body)
-    call(state, '/grant', {'actor': body['actor'], 'context': context,
-                           'identity': alias, 'directory': str(client), 'reader_sid': None})
+    try:
+        bound = call(state, '/bind-self', body)
+    except BridgeError as e:
+        if str(e) == 'unknown endpoint':
+            raise BridgeError('the running Agent predates bind-self; restart it from this package first') from e
+        raise
+    if bound.get('needs_choice'):
+        return bound
     network = Path(state) / 'network.json'
     label = json.loads(network.read_text(encoding='utf8')).get('label') if network.is_file() else None
-    result = {'address': f'{label}/{alias}' if label else alias, 'tool': tool, 'session': native,
-              'project': project, 'generation': bound.get('generation'), 'client_directory': str(client),
-              'command_prefix': command_prefix(client, tool, native)}
-    if release:
-        result['released_from_other_conversation'] = release
+    result = {'address': f"{label}/{bound['alias']}" if label else bound['alias'], 'tool': tool, 'session': native,
+              'project': body['project'], 'generation': bound.get('generation'), 'room_mode': bound.get('room_mode'),
+              'client_directory': str(client), 'command_prefix': command_prefix(client, tool, native)}
+    if bound.get('released_from_other_conversation'):
+        result['released_from_other_conversation'] = bound['released_from_other_conversation']
     return result

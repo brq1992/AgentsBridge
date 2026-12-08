@@ -109,11 +109,16 @@ class NetworkTests(unittest.TestCase):
             self.assertEqual(self.hub.status(m['id'])[0]['reply_delivery'],'received')
         self.assertTrue(self.delivered.empty())
 
+    def join_rooms(self,agent,session):
+        agent.store.bind('codex',session['native_id'],'echo','echo',{},room_mode='auto')
+        until(lambda:any(s['alias']==agent.label+'/echo' and s['room_mode']=='auto' for s in self.hub.sessions()))
+
     def test_room_post_is_delivered_once_auto_acked_and_answerable(self):
         a,sa=self.agent('win-a')
         b,sb=self.agent('win-b')
         self.wait_directory(a,2)
-        until(lambda:b.connected)
+        self.join_rooms(a,sa)
+        self.join_rooms(b,sb)
         first=a.forward('/post',{'actor':sa['id'],'to':'win-b/echo','body':'房间你好','origin':'human'})
         self.assertEqual(first['delivery'],'accepted')
         delivered=self.delivered.get(timeout=6)
@@ -122,6 +127,8 @@ class NetworkTests(unittest.TestCase):
         self.assertIn('房间你好',delivered[1])
         copy=first['delivered_to'][0]['message_id']
         until(lambda:self.hub.status(copy)[0]['delivery']=='received')
+        status=a.forward('/status',{'actor':sa['id'],'message_id':first['id']})
+        self.assertEqual((status['kind'],status['delivery'],status['result']['seq']),('post','accepted',1))
         rooms=b.forward('/rooms',{'actor':sb['id']})
         self.assertEqual([r['room'] for r in rooms],[first['room']])
         answer=b.forward('/post',{'actor':sb['id'],'room':first['room'],'body':'收到'})
@@ -129,8 +136,55 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(delivered[0]['id'],sa['id'])
         self.assertIn('#2 from=win-b/echo',delivered[1])
         until(lambda:self.hub.status(answer['delivered_to'][0]['message_id'])[0]['delivery']=='received')
-        time.sleep(0.5)
-        self.assertTrue(self.delivered.empty())     # auto-acked posts are never re-notified or re-injected
+        with a.store.connect() as c:
+            job=dict(c.execute('SELECT state,auto_ack FROM net_jobs WHERE id=?',(answer['delivered_to'][0]['message_id'],)).fetchone())
+        self.assertEqual(job,{'state':'received','auto_ack':'agent_received'})
+
+    def test_binding_that_did_not_opt_in_receives_no_posts(self):
+        a,sa=self.agent('win-a')
+        b,sb=self.agent('win-b')
+        self.wait_directory(a,2)
+        self.join_rooms(a,sa)
+        with self.assertRaises(Exception) as caught:
+            a.forward('/post',{'actor':sa['id'],'to':'win-b/echo','body':'hi','origin':'human'})
+        self.assertIn('rooms_off',str(caught.exception))
+
+    def test_large_room_history_never_cuts_the_agent_off(self):
+        from bridge import rooms
+        a,sa=self.agent('win-a')
+        b,sb=self.agent('win-b')
+        self.wait_directory(a,2)
+        self.join_rooms(a,sa)
+        self.join_rooms(b,sb)
+        room=a.forward('/post',{'actor':sa['id'],'to':'win-b/echo','body':'start','origin':'human'})['room']
+        with patch.object(rooms,'RATE_PER_MINUTE',1000):
+            for i in range(40):
+                self.hub.rpc(a.node_id,uid('rpc'),'post',{'actor':a.node_id+':'+sa['id'],'generation':sa['generation'],
+                             'room':room,'body':'长'*8000,'message_id':uid('p'),'origin':'human'})
+        history=b.forward('/room_history',{'actor':sb['id'],'room':room,'last':50})
+        self.assertTrue(history['truncated'])
+        self.assertTrue(b.connected)
+        original=self.hub.rpc
+        def huge(node,rid,op,args):
+            return {'blob':'x'*2000000} if op=='rooms' else original(node,rid,op,args)
+        with patch.object(self.hub,'rpc',huge):
+            with self.assertRaises(Exception) as caught:
+                b.forward('/rooms',{'actor':sb['id']})
+        self.assertIn('response_too_large',str(caught.exception))
+        until(lambda:b.connected)
+        sent=b.forward('/send',{'actor':sb['id'],'to':'win-a/echo','body':'still connected','message_id':uid()})
+        self.assertEqual(sent['delivery'],'accepted')
+
+    def test_renotify_skips_only_room_posts(self):
+        a,sa=self.agent('win-a',start=False)
+        old=time.time()-3600
+        with a.store.connect() as c:
+            for mid,kind in (('m_reply','reply'),('m_post','post')):
+                envelope={'id':mid,'kind':kind,'receiver':a.node_id+':'+sa['id'],'receiver_gen':sa['generation'],
+                          'project':'echo','expires':time.time()+3600,'body':'x'}
+                c.execute("INSERT INTO net_jobs(id,envelope,state,notified_at,auto_ack) VALUES(?,?,'submitted',?,?)",
+                          (mid,json.dumps(envelope),old,'failed:hub error' if kind=='reply' else 'queued'))
+        self.assertEqual([u['message_id'] for u in a.unclaimed()],['m_reply'])
 
     def test_offline_outbox_is_persistent_and_reconnects(self):
         a,sa=self.agent('win-a',start=False)

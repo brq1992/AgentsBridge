@@ -158,7 +158,12 @@ def main():
     bind_self.add_argument('--takeover', action='store_true',
                            help='Move --alias (or the default name) here from another conversation on this node')
     bind_self.add_argument('--project', help='Default: site.json "project", else agentbridge-m0')
-    bind_self.add_argument('--client-directory', help='Default: <state parent>/clients/<alias>/agentbridge-client')
+    bind_self.add_argument('--mode', choices=['auto', 'read', 'off'],
+                           help='Rooms: auto = may reply when addressed (default on first use), read = never '
+                                'replies, off = not in rooms; omitted keeps the current choice')
+    bind_self.add_argument('--client-directory',
+                           help='Default: <state parent>/clients/<tool>-<uuid prefix>/agentbridge-client')
+    sub.add_parser('stale', help='Bindings that look abandoned (Claude closed, Codex idle a day)')
     unbind = sub.add_parser('unbind')
     unbind.add_argument('--alias', required=True)
     refresh = sub.add_parser('refresh-claude')
@@ -210,6 +215,7 @@ def main():
     room_history = sub.add_parser('room-history')
     room_history.add_argument('--room', required=True)
     room_history.add_argument('--last', type=int, default=20)
+    room_history.add_argument('--seq', type=int, help='Only this post (for a shortened delivery)')
     status = sub.add_parser('status')
     status.add_argument('--message')
     args = p.parse_args()
@@ -236,7 +242,8 @@ def main():
             from .selfbind import bind_self
             if args.tool or args.session:
                 raise BridgeError('bind-self detects the calling conversation; use bind for any other session')
-            result = bind_self(args.state, args.alias, args.project, args.client_directory, args.takeover)
+            result = bind_self(args.state, args.alias, args.project, args.client_directory, args.takeover,
+                               args.mode)
             print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
             return
         tool = args.tool or ('codex' if os.environ.get('CODEX_THREAD_ID') else None)
@@ -248,7 +255,7 @@ def main():
                 and context['codex_thread_id'] and context['codex_thread_id'] != native):
             raise BridgeError('explicit Codex session differs from calling CODEX_THREAD_ID')
         body = {'actor': f'{tool}:{native}', 'context': context}
-        routes = {'doctor': '/health', 'discover': '/discover', 'list': '/sessions', 'unbind': '/unbind',
+        routes = {'doctor': '/health', 'discover': '/discover', 'list': '/sessions', 'unbind': '/unbind', 'stale': '/stale',
                   'stop': '/stop', 'bind': '/bind', 'send': '/send', 'ack': '/ack', 'reply': '/reply', 'status': '/status',
                   'grant-client': '/grant', 'refresh-claude': '/refresh-claude',
                   'refresh-codex': '/refresh-codex', 'qualify-claude': '/qualify-claude', **ROOM_COMMANDS}
@@ -278,7 +285,7 @@ def main():
         if args.command == 'room-add':
             body['member'] = args.member
         if args.command == 'room-history':
-            body['last'] = args.last
+            body.update(last=args.last, seq=args.seq)
         if args.command in ('ack', 'reply', 'status', 'handle'):
             body['message_id'] = args.message
         if args.command == 'reply':
