@@ -21,20 +21,27 @@ AgentBridge 让多台 Windows 机器上**已经打开的原会话**（Claude Cod
 
 ## 1a. 接入新机器（两个脚本）
 
-1. **Hub 管理员**，在 Hub 机器上、内部包目录里（`$hubState` 是 Hub 状态目录）：
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\invite-node.ps1 -State "$hubState"
-   ```
-   脚本会问新机器的 IPv4 和节点名（默认 `win-<IP 尾号>`），开节点（同名节点开过但没接入时直接复用）并打印一次性邀请码：
-   1 小时内有效，只能从那个 IP 用一次。把邀请码私下交给对方，不要贴进任何 AI 对话。只读管理命令，不影响正在运行的 Hub。
-2. **新机器**，核对 ZIP 哈希并解压到长期保留的目录后，在开始菜单打开的**普通** PowerShell（不要以管理员身份运行）里、
+1. **新机器**，核对 ZIP 哈希并解压到长期保留的目录后，在开始菜单打开的**普通** PowerShell（不要以管理员身份运行）里、
    包内 `agentbridge` 目录：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1
    ```
-   依次：检查环境（不是管理员窗口、自带 Python、能连到 Hub、能独立启动 Agent）→ 问邀请码并接入 → 启动 Agent →
-   给本用户已有的 Claude / Codex 装 agentbridge skill（`-SkillTarget` 指定目录，`-NoSkill` 跳过）→ 确认已连上 Hub。
-   可以重复运行：已接入的机器不再问邀请码，在运行的 Agent 保持不动。重启电脑后再运行一次即可启动 Agent。
+   先检查环境（不是管理员窗口、自带 Python、能连到 Hub、能独立启动 Agent），再显示 **Hub 看到的本机 IP** 并等待输入邀请码。
+   把这个 IP 报给管理员（装了 VPN、Hyper-V、WSL 的电脑 `ipconfig` 有好几个地址，以脚本显示的为准）。
+   拿到邀请码后：接入 → 启动 Agent → 给本用户已有的 Claude / Codex（含 `CODEX_HOME`）装 agentbridge skill
+   （`-SkillTarget` 指定目录，`-NoSkill` 跳过）→ 确认已连上 Hub。
+   可以重复运行：已接入的机器不再问邀请码，在运行的 Agent 保持不动。重启电脑后再运行一次即可启动 Agent；
+   这时 Hub 暂时连不上也会照常启动，等 Hub 恢复后自动连上。
+2. **Hub 管理员**，在 Hub 机器上、内部包目录里（`$hubState` 是 Hub 状态目录）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\invite-node.ps1 -State "$hubState"
+   ```
+   脚本会问新机器的 IPv4（不要带前导零）和节点名（默认 `win-<IP 尾号>`），开节点（同名节点开过但没接入时直接复用）并给出
+   一次性邀请码：1 小时内有效，只能从那个 IP 用一次。把邀请码私下交给对方，不要贴进任何 AI 对话。
+   - 它往 Hub 数据库写入节点和邀请码，正在运行的 Hub 不用重启。项目默认取 `site.json` 的 `project`，与 `bind-self` 一致。
+   - 在 AI 工具的终端、管道或日志里运行时（输出被捕获）不打印邀请码，只给出保存它的私有文件，由管理员自己打开查看。
+   - 节点名已经接入或已停用时不能再邀请，脚本会建议一个新名字（如 `win-143-2`）。接入时网络恰好中断、
+     对方拿不到凭据，节点名也会处于"已接入"，同样换个名字重新邀请即可。
 
 `-ExecutionPolicy Bypass` 只对这一次运行生效，不改系统设置。旧的 `join-windows.ps1` 仍可用，它还会引导 M1 echo 测试的会话绑定。
 
