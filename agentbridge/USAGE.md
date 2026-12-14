@@ -19,6 +19,28 @@ AgentBridge 让多台 Windows 机器上**已经打开的原会话**（Claude Cod
 下文 `$bridgeRoot` 是安装目录（含 `agentbridge.py` 和 `runtime\`），`$bridgeState` 是 Agent 私有状态目录，
 `$hubState` 是 Hub 私有状态目录。
 
+## 1a. 接入新机器（两个脚本）
+
+1. **Hub 管理员**，在 Hub 机器上、内部包目录里（`$hubState` 是 Hub 状态目录）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\invite-node.ps1 -State "$hubState"
+   ```
+   脚本会问新机器的 IPv4 和节点名（默认 `win-<IP 尾号>`），开节点（同名节点开过但没接入时直接复用）并打印一次性邀请码：
+   1 小时内有效，只能从那个 IP 用一次。把邀请码私下交给对方，不要贴进任何 AI 对话。只读管理命令，不影响正在运行的 Hub。
+2. **新机器**，核对 ZIP 哈希并解压到长期保留的目录后，在开始菜单打开的**普通** PowerShell（不要以管理员身份运行）里、
+   包内 `agentbridge` 目录：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1
+   ```
+   依次：检查环境（不是管理员窗口、自带 Python、能连到 Hub、能独立启动 Agent）→ 问邀请码并接入 → 启动 Agent →
+   给本用户已有的 Claude / Codex 装 agentbridge skill（`-SkillTarget` 指定目录，`-NoSkill` 跳过）→ 确认已连上 Hub。
+   可以重复运行：已接入的机器不再问邀请码，在运行的 Agent 保持不动。重启电脑后再运行一次即可启动 Agent。
+
+`-ExecutionPolicy Bypass` 只对这一次运行生效，不改系统设置。旧的 `join-windows.ps1` 仍可用，它还会引导 M1 echo 测试的会话绑定。
+
+接入第一个对话（`/agentbridge`）后跑一次 doctor，看 `result.endpoint_health` 里它是不是 `ready`：`warnings` 为空不代表能收到消息。
+本机 Claude 比本包认可的版本新时显示 `claude_version_unqualified`，处理见第 4 节第 1 条。先接入再拉进群，接入前发的房间消息不会补投。
+
 ## 2. 日常使用（每台机器相同）
 
 1. **启动 Agent**：在文件资源管理器里双击 independent-launcher 的 `Start-Agent.cmd`（先按其 README 配好 `profile.json`）。
@@ -97,8 +119,8 @@ AgentBridge 让多台 Windows 机器上**已经打开的原会话**（Claude Cod
    届时各节点 `network.json` 里固定的证书都要更换。
 6. **接入新会话**：在该机器上 `bind`（Claude 用原会话 UUID；Codex 另加 `--cli` 与 `--codex-home`），再运行
    `configure-m1-session.py`（Claude 加 `--install-claude-rules`），把生成的政策文件交给该会话并由本机用户确认授权。
-7. **接入新机器**：Hub 管理员 `hub-node-add`、`hub-invite`，新机器运行
-   `join-windows.ps1 -Hub wss://HUB_HOST:9741 -Code … -Fingerprint …`。见 M1_WINDOWS.md。
+7. **接入新机器**：Hub 管理员运行 `invite-node.ps1`，新机器运行 `setup-windows.ps1`，见 1a。
+   不用内部包时：`hub-node-add`、`hub-invite`，新机器 `join-windows.ps1 -Hub wss://HUB_HOST:9741 -Code … -Fingerprint …`，见 M1_WINDOWS.md。
 
 ## 5. 不要做的事
 
