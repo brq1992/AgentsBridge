@@ -38,6 +38,21 @@ class APITests(unittest.TestCase):
     def test_health(self):
         self.assertEqual(call(self.state, '/health', {})['protocol'], '1.2')
 
+    def test_qualify_switch_keeps_existing_approvals(self):
+        path = self.state / 'qualified-claude.json'
+        path.write_text(json.dumps({'versions': ['1.0.0'], 'auto_versions': ['2.0.0']}), encoding='utf8')
+        try:
+            off = call(self.state, '/qualify-claude', {'auto': 'off'})
+            self.assertEqual((off['auto'], off['local_versions'], off['auto_versions']), (False, ['1.0.0'], ['2.0.0']))
+            self.assertIs(json.loads(path.read_text(encoding='utf8'))['auto'], False)
+            self.assertTrue(call(self.state, '/qualify-claude', {'auto': 'on'})['auto'])
+            with self.assertRaises(BridgeError):
+                call(self.state, '/qualify-claude', {})
+            with self.assertRaises(BridgeError):
+                call(self.state, '/qualify-claude', {'auto': 'maybe'})
+        finally:
+            path.unlink()
+
     def test_missing_token_denied(self):
         req = urllib.request.Request(self.config['url'] + '/health', b'{}')
         with self.assertRaises(urllib.error.HTTPError) as e:

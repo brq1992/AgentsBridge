@@ -32,7 +32,7 @@ Refresh may recover an unexpired `blocked` delivery only if the complete local r
 
 ## Limits and acceptance
 
-Body limit 32 KiB UTF-8; 50 unconfirmed messages per target; four envelopes per pull; WebSocket frame limit 1 MiB. Native escaped Windows command-line limits still apply. Claude qualification remains restricted to versions listed in adapters.py.
+Body limit 32 KiB UTF-8; 50 unconfirmed messages per target; four envelopes per pull; WebSocket frame limit 1 MiB. Native escaped Windows command-line limits still apply. Claude qualification is restricted to versions listed in adapters.py plus versions approved locally in qualified-claude.json: by an administrator (`qualify-claude --version`) or by the Agent itself when every live session of a new plain release number passes the structural check (`auto_versions`; `qualify-claude --auto off` disables this).
 
 Automated tests use independent local Agent state directories, real TLS/WebSockets and simulated native queues. They do not count as two physical Windows machines or original model sessions.
 

@@ -171,8 +171,10 @@ def main():
     refresh_codex = sub.add_parser('refresh-codex', help='Same-generation Codex CLI path renewal after an app update')
     refresh_codex.add_argument('--alias', required=True)
     refresh_codex.add_argument('--cli', help='New codex.exe; omitted = the single installed sibling version')
-    qualify = sub.add_parser('qualify-claude', help='Approve a Claude version after a live structural check')
-    qualify.add_argument('--version', required=True)
+    qualify = sub.add_parser('qualify-claude', help='Approve a Claude version after a live structural check, '
+                                                       'or turn the Agent\'s automatic approval on/off')
+    qualify.add_argument('--version')
+    qualify.add_argument('--auto', choices=('on', 'off'))
     grant = sub.add_parser('grant-client')
     grant.add_argument('--alias', required=True)
     grant.add_argument('--directory', required=True)
@@ -268,6 +270,7 @@ def main():
             body['cli'] = args.cli
         if args.command == 'qualify-claude':
             body['version'] = args.version
+            body['auto'] = args.auto
         if args.command == 'grant-client':
             body.update(identity=args.alias, directory=args.directory, reader_sid=args.reader_sid)
         if args.command in ('send', 'reply'):

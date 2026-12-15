@@ -58,7 +58,7 @@ python agentbridge.py --state AGENT_STATE refresh-claude --alias LOCAL_ALIAS
 LOCAL_ALIAS 为本机绑定别名。命令只接受准确原 UUID 的一个存活且版本已认证的端点；保留原逻辑身份和会话客户端权限。仅对未过期、从未开始原生提交的预检阻塞消息请求 Hub 恢复；已提交、已收到和不确定消息不会重投。会话作用域客户端不能运行此命令。
 
 自 R3 起 Agent 每 5 秒自动刷新同一 UUID 的端点，一般无需手动执行。Codex 应用更新后 CLI 路径失效时使用
-`refresh-codex --alias LOCAL_ALIAS`；Claude 新版本需先由管理员 `qualify-claude --version X` 批准（见 USAGE.md）。
+`refresh-codex --alias LOCAL_ALIAS`；Claude 新版本由 Agent 结构检查通过后自动认可，`qualify-claude --auto off` 可改回由管理员 `qualify-claude --version X` 批准（见 USAGE.md）。
 
 Claude 收发命令应使用政策里的完整固定前缀，每个 ack/reply 分别执行。把路径改写成变量或合并命令可能产生新的工具审批；旧审批不会因后台规则已经存在而自动释放。
 

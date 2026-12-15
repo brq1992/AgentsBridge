@@ -105,9 +105,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.current()['metadata'],self.session['metadata'])
 
     def test_unqualified_version_and_reused_pid_are_rejected(self):
-        p=self.registry_entry(version='99.0.0')
+        adapters.configure(self.root)            # automatic approval on, as in the Agent
+        self.addCleanup(adapters.configure,None)
+        p=self.registry_entry(version='99.0.0')  # no peerProtocol: fails the structural check
         self.agent.recover_endpoints()
         self.assertEqual(self.current()['metadata'],self.session['metadata'])
+        self.assertIn('structural check failed',self.agent.endpoint_health[self.session['id']].get('hint',''))
+        self.assertFalse((self.root/adapters.QUALIFIED_FILE).exists())
         p.unlink()
         self.registry_entry()
         self.process.return_value='999'

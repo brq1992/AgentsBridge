@@ -43,6 +43,8 @@ class Review(unittest.TestCase):
                 thread.join(3)
         self.assertEqual(result, ['claude_registry_unreadable'])
     def test_braces_in_unqualified_version_do_not_abort_recovery(self):
+        adapters.configure(self.root)            # automatic approval on, as in the Agent
+        self.addCleanup(adapters.configure, None)
         self.registry_entry(version='99.{build}')
         self.agent.recover_endpoints()
         self.assertEqual(self.agent.endpoint_health[self.session['id']]['reason'],

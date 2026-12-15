@@ -164,6 +164,16 @@ def run(state, hub_config=None):
                     warnings = []
                     member = in_job()
                     result['windows_job_member'] = member
+                    qualified, readable = adapters.read_qualified()
+                    if not readable:
+                        warnings.append('qualified-claude.json cannot be read; automatic Claude version approval is paused')
+                    result['claude_versions'] = {'auto_approval': readable and adapters.auto_switch_on(qualified),
+                                                 'approved_by_agent': adapters._listed(qualified, 'auto_versions'),
+                                                 'approved_by_administrator': adapters._listed(qualified, 'versions')}
+                    blocked = [h for h in remote.endpoint_health.values() if h.get('reason') == 'claude_version_unqualified']
+                    if blocked:
+                        warnings.append(str(len(blocked)) + ' Claude binding(s) cannot receive: runtime version not '
+                                        'approved (see endpoint_health hints)')
                     if member:
                         warnings.append('Agent runs inside a Windows job; if it was started from an AI tool shell '
                                         'it stops when that app exits')
@@ -236,23 +246,36 @@ def run(state, hub_config=None):
             return {'session_id': refreshed['id'], 'generation': refreshed['generation'], 'cli': metadata['cli'],
                     'cli_version': version, 'retry_queued': retries}
         if path == '/qualify-claude':
-            version = b['version']
-            if not isinstance(version, str) or not version or len(version) > 32:
+            version, auto = b.get('version'), b.get('auto')
+            if auto not in (None, 'on', 'off') or (version is None and auto is None):
+                raise BridgeError('give --version and/or --auto on|off')
+            if version is not None and (not isinstance(version, str) or not version or len(version) > 32):
                 raise BridgeError('invalid version')
-            live = [r for r in adapters.discover_claude() if r.get('version') == version]
-            if not live:
-                raise BridgeError('no live Claude session with that version to check')
-            for entry in live:
-                adapters.claude_structure(entry['registry'])
-            target = state / adapters.QUALIFIED_FILE
-            try:
-                approved = json.loads(target.read_text(encoding='utf8')).get('versions', [])
-            except (OSError, ValueError):
-                approved = []
-            approved = sorted(set(approved) | {version})
-            save_private(target, {'versions': approved,
-                                  'note': 'approved locally by qualify-claude after structural check'})
-            return {'qualified': version, 'checked_sessions': len(live), 'local_versions': approved}
+            with adapters._qualify_lock:
+                data, readable = adapters.read_qualified()
+                if not readable:
+                    raise BridgeError('qualified-claude.json exists but cannot be read; fix or remove it first')
+                result = {}
+                if version is not None:
+                    live = [r for r in adapters.discover_claude() if r.get('version') == version]
+                    if not live:
+                        raise BridgeError('no live Claude session with that version to check')
+                    for entry in live:
+                        adapters.claude_structure(entry['registry'])
+                    data['versions'] = sorted(set(adapters._listed(data, 'versions')) | {version})
+                    data['note'] = ('versions: approved by qualify-claude; auto_versions: approved by the Agent; '
+                                    'both after the structural check')
+                    result.update(qualified=version, checked_sessions=len(live))
+                if auto is not None:
+                    data['auto'] = auto == 'on'
+                try:
+                    adapters.save_qualified(data)
+                except OSError:
+                    raise BridgeError('could not write qualified-claude.json; retry') from None
+                adapters.reset_auto_failures()
+            return result | {'local_versions': adapters._listed(data, 'versions'),
+                             'auto_versions': adapters._listed(data, 'auto_versions'),
+                             'auto': adapters.auto_switch_on(data)}
         if path == '/bind':
             tool = b['tool']
             if tool == 'claude':

@@ -108,11 +108,17 @@ AgentBridge 让多台 Windows 机器上**已经打开的原会话**（Claude Cod
 
 ## 4. 常见情况
 
-1. **Claude 自动更新后收不到消息**：doctor 显示 `reason=claude_version_unqualified`。确认新版本正常后：
+1. **Claude 自动更新**：Agent 第一次遇到新版本时，对该版本所有正在运行的会话做结构检查（消息协议 1、进程身份、
+   本机管道、唯一的密钥文件），全部通过就自动认可，记进本机 `qualified-claude.json` 的 `auto_versions`，照常投递。
+   doctor 的 `claude_versions` 列出自动认可和手动认可的版本。检查不通过时仍报 `reason=claude_version_unqualified`，
+   hint 写明哪一项没过（例如 Claude 换了消息协议），这时应停下来确认，不要绕过。
+   想改回每个新版本都由管理员认可：
    ```powershell
-   & "$bridgeRoot\runtime\python.exe" "$bridgeRoot\agentbridge.py" --state "$bridgeState" qualify-claude --version <新版本号>
+   & "$bridgeRoot\runtime\python.exe" "$bridgeRoot\agentbridge.py" --state "$bridgeState" qualify-claude --auto off
    ```
-   要求该版本的 Claude 会话正在运行；通过结构检查才会写入本机 `qualified-claude.json`。
+   之后手动认可：`qualify-claude --version <新版本号>`（要求该版本的 Claude 会话正在运行）；`--auto on` 恢复自动认可。
+   `qualified-claude.json` 读不出来（手改坏了）时，自动认可暂停、文件不会被覆盖，doctor 有警告。回滚到 2026-12-14 之前
+   的 Agent 后再执行 `qualify-claude`，会把 `"auto": false` 丢掉，升级回来后自动认可重新打开。
 2. **Codex 自动更新后收不到消息**：doctor 显示 `reason=codex_cli_missing`。
    ```powershell
    & "$bridgeRoot\runtime\python.exe" "$bridgeRoot\agentbridge.py" --state "$bridgeState" refresh-codex --alias <本地别名>

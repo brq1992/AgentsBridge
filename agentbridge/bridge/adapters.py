@@ -2,11 +2,13 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 from .store import BridgeError
@@ -16,10 +18,16 @@ if os.name == 'nt':
 
 
 QUALIFIED_CLAUDE = {'2.1.321', '2.1.325'}
-# Versions an administrator approved locally with `qualify-claude` after the structural
-# check below; kept in the private state directory so no repackaging is needed.
+# Versions approved locally after the structural check below, kept in the private state
+# directory so no repackaging is needed: "versions" by an administrator (qualify-claude),
+# "auto_versions" by the Agent itself when a new version first shows up and every live
+# session of it passes the same check. "auto": false turns the automatic approval off.
 QUALIFIED_FILE = 'qualified-claude.json'
+AUTO_VERSION = re.compile(r'[0-9]{1,4}(\.[0-9]{1,6}){1,3}')
+AUTO_RETRY_SECONDS = 60   # a version that failed the check is checked again after this long
 _state_directory = None
+_qualify_lock = threading.Lock()   # every read-modify-write of the approval file
+_auto_failures = {}                # version -> (monotonic time, reason) of the last failed attempt
 
 
 class EndpointError(BridgeError):
@@ -33,18 +41,116 @@ class EndpointError(BridgeError):
 def configure(state):
     global _state_directory
     _state_directory = Path(state) if state else None
+    _auto_failures.clear()
+
+
+def read_qualified():
+    """(data, readable): the local approval file as a dict. A missing file (or no state directory)
+    is ({}, True). A file that exists but cannot be read or parsed is ({}, False): callers must
+    then neither treat automatic approval as on nor write the file (that would erase what an
+    administrator put there). Notepad's UTF-8 BOM is accepted."""
+    if _state_directory is None:
+        return {}, True
+    try:
+        data = json.loads((_state_directory / QUALIFIED_FILE).read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, ValueError):
+        return {}, False
+    return (data, True) if isinstance(data, dict) else ({}, False)
+
+
+def qualified_record():
+    return read_qualified()[0]
+
+
+def auto_switch_on(data):
+    # Only an absent key or a literal true means on; "auto": 0, "off" or anything else is off.
+    return data.get('auto', True) is True
+
+
+def _listed(data, key):
+    values = data.get(key, [])
+    return [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
 
 
 def qualified_versions():
-    versions = set(QUALIFIED_CLAUDE)
-    if _state_directory is not None:
-        path = _state_directory / QUALIFIED_FILE
+    data = qualified_record()
+    return set(QUALIFIED_CLAUDE) | set(_listed(data, 'versions')) | set(_listed(data, 'auto_versions'))
+
+
+def auto_qualify_enabled():
+    data, readable = read_qualified()
+    return _state_directory is not None and readable and auto_switch_on(data)
+
+
+def save_qualified(data):
+    """Write the approval file; call with _qualify_lock held. Retries briefly because on Windows
+    the rename fails while another thread has the file open for reading."""
+    from .provision import save_private
+    for attempt in range(5):
         try:
-            versions.update(v for v in json.loads(path.read_text(encoding='utf8')).get('versions', [])
-                            if isinstance(v, str))
-        except (OSError, ValueError, AttributeError):
-            pass
-    return versions
+            save_private(_state_directory / QUALIFIED_FILE, data)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
+def reset_auto_failures():
+    _auto_failures.clear()
+
+
+def auto_qualify(version):
+    """Approve a Claude version the first time it is seen, without an administrator.
+
+    It runs the same fail-closed structural check as qualify-claude on every live session of
+    that version and records the version only when all of them pass. Returns None on approval,
+    otherwise a short fixed reason for the endpoint hint (never exception text or paths).
+    Off when no state directory is configured, the approval file says so, or the file exists
+    but cannot be read. A failed version is not checked again for AUTO_RETRY_SECONDS, so the
+    5-second endpoint recovery does not rescan sessions for it every pass.
+    """
+    if not isinstance(version, str) or not AUTO_VERSION.fullmatch(version):
+        return 'version string is not a plain release number'
+    if _state_directory is None:
+        return 'automatic approval is off'
+    failed = _auto_failures.get(version)
+    if failed and time.monotonic() - failed[0] < AUTO_RETRY_SECONDS:
+        return failed[1]
+    with _qualify_lock:
+        data, readable = read_qualified()
+        if not readable:
+            return 'qualified-claude.json cannot be read; automatic approval paused'
+        if not auto_switch_on(data):
+            return 'automatic approval is off'
+        if version in qualified_versions():
+            return None
+        reason = None
+        live = [r for r in discover_claude() if r.get('version') == version]
+        if not live:
+            reason = 'no live session of that version to check'
+        for entry in live:
+            try:
+                claude_structure(entry['registry'])
+            except BridgeError as e:
+                reason = 'structural check failed: ' + str(e)[:120]   # fixed messages from claude_structure
+            except (OSError, ValueError, KeyError, TypeError):
+                reason = 'structural check failed: session files could not be read'
+            if reason:
+                break
+        if not reason:
+            data['auto_versions'] = sorted(set(_listed(data, 'auto_versions')) | {version})
+            try:
+                save_qualified(data)
+            except OSError:
+                reason = 'could not record the approval'
+        if reason:
+            _auto_failures[version] = (time.monotonic(), reason)
+            return reason
+        _auto_failures.pop(version, None)
+    return None
 
 
 def claude_session_ids(registry):
@@ -232,9 +338,11 @@ def claude_structure(registry_path):
 def claude_preflight(session):
     meta = json.loads(session['metadata'])
     if meta['version'] not in qualified_versions():
-        raise EndpointError('unqualified Claude runtime version', 'claude_version_unqualified',
-                            'Claude ' + str(meta['version'])[:32] + ' is not approved; an administrator can run '
-                            'qualify-claude after checking it, or install a release that lists it')
+        reason = auto_qualify(meta['version'])
+        if reason:
+            raise EndpointError('unqualified Claude runtime version', 'claude_version_unqualified',
+                                'Claude ' + str(meta['version'])[:32] + ' is not approved (' + reason + '); an '
+                                'administrator can run qualify-claude after checking it, or install a release that lists it')
     try:
         r = json.loads(Path(meta['registry']).read_text(encoding='utf8'))
     except (OSError, ValueError):

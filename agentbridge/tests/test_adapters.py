@@ -29,9 +29,13 @@ class ClaudePreflightTests(unittest.TestCase):
                 self.assertEqual(adapters.claude_preflight(self.make(version)), (PIPE, 'c' * 32))
 
     def test_unqualified_version_still_rejected(self):
-        with patch('bridge.adapters.process_start', return_value='99'):
-            with self.assertRaisesRegex(BridgeError, 'unqualified'):
+        # Automatic approval is on (state configured) but finds no live session to check.
+        adapters.configure(tempfile.mkdtemp())
+        self.addCleanup(adapters.configure, None)
+        with patch('bridge.adapters.process_start', return_value='99'),                 patch('bridge.adapters.discover_claude', return_value=[]):
+            with self.assertRaisesRegex(BridgeError, 'unqualified') as caught:
                 adapters.claude_preflight(self.make('2.1.999'))
+        self.assertIn('no live session', caught.exception.hint)
 
 
 if __name__ == '__main__':
